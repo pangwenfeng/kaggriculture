@@ -42,6 +42,7 @@ kaggriculture/
 │   └── build_submission.py # 内联打包,输出顶层 main.py
 ├── PLAN.md                 # 里程碑计划与进度
 ├── EXPERIENCE.md           # 实测数据与迭代优化日志
+├── RESULT.md               # Kaggle 排行榜提交结果记录
 ├── Getting_Started.md      # 官方教程解析
 ├── README_OFFICAL.md       # 官方完整规则文档(机制/价格函数/回合处理顺序)
 └── AGENTS_OFFICAL.md       # 官方智能体开发指南(观测/动作格式/提交流程)
