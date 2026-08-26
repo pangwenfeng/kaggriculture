@@ -2,7 +2,10 @@
 """Export a trained SB3 PPO checkpoint to pure-numpy JSON weights.
 
 Usage:
-    python rl/export.py --ckpt rl/checkpoints/cur720.zip --out rl/rl_weights.json
+    python rl/export.py --ckpt rl/models/cur240.zip --out rl/rl_weights.json
+
+Checkpoints referenced for submission live in rl/models/ (tracked in git);
+training intermediates/backups stay in rl/checkpoints/ (gitignored).
 
 The JSON layout matches rl/policy_np.py: shared trunk layers (weight + bias
 pairs, tanh activated) plus one linear head per action dimension.

@@ -9,6 +9,9 @@ Usage:
     python scripts/train_rl.py --curriculum --timesteps 200000
 
 Checkpoints land in rl/checkpoints/; tensorboard logs in rl/logs/.
+After evaluation, copy the chosen delivery checkpoint to rl/models/ (the only
+checkpoint folder referenced for submission; tracked in git), e.g.:
+    Copy-Item rl/checkpoints/cur240.zip rl/models/cur240.zip
 """
 
 import argparse

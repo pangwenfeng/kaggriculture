@@ -59,8 +59,9 @@ desktop.ini
 # is the submission deliverable; uncomment to ignore it instead:
 # /main.py
 
-# RL training outputs (regenerable via scripts/train_rl.py; the delivery
-# weights live in rl/rl_weights.json and embedded in main.py)
+# RL training intermediates & backups (regenerable via scripts/train_rl.py,
+# NOT uploaded to Kaggle). The delivery checkpoint referenced for submission
+# lives in rl/models/ and IS tracked in git.
 rl/checkpoints/
 rl/logs/
 

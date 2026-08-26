@@ -32,7 +32,9 @@ kaggriculture/
 │   ├── heuristic_policy.py # 同管线启发式基线(小麦循环)
 │   ├── policy_np.py        # 纯 numpy 推理(提交端使用)
 │   ├── export.py           # SB3 检查点 -> 权重 JSON 导出
-│   └── rl_weights.json     # 当前交付权重(cur240,≈671 KiB)
+│   ├── rl_weights.json     # 当前交付权重(cur240,≈671 KiB)
+│   ├── models/             # 交付模型目录(仅 cur240.zip,入 git,提交时引用)
+│   └── checkpoints/        # 训练中间/备用检查点(gitignore,不上传 Kaggle)
 ├── scripts/
 │   ├── run_local.py        # 本地对局评估
 │   ├── train_rl.py         # PPO 课程训练(96→240→720,支持 --bc 热启动)

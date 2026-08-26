@@ -10,7 +10,7 @@ from stable_baselines3 import PPO
 from rl.env_wrapper import KaggricultureGym
 from rl.policy_np import NumpyPolicy
 
-CKPT = sys.argv[1] if len(sys.argv) > 1 else "rl/checkpoints/cur240.zip"
+CKPT = sys.argv[1] if len(sys.argv) > 1 else "rl/models/cur240.zip"
 WEIGHTS = sys.argv[2] if len(sys.argv) > 2 else "rl/rl_weights.json"
 
 model = PPO.load(CKPT)

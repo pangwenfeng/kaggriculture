@@ -2,7 +2,7 @@
 """Evaluate a trained PPO checkpoint against the heuristic baseline.
 
 Usage:
-    python scripts/eval_rl.py --ckpt rl/checkpoints/cur720.zip --games 5
+    python scripts/eval_rl.py --ckpt rl/models/cur240.zip --games 5
     python scripts/eval_rl.py --policy heuristic          # baseline only
 """
 
