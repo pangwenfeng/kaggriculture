@@ -1,0 +1,91 @@
+# 启发式实验分支计划(分支 `m2-strategy-search`)
+
+> 本分支**暂不使用 RL**(RL 交付保留在 `main` 分支作为参照基线)。
+> 路线输入:`ChatGPT_SUGGESTION.md`;开发主轴沿用 `PLAN.md` 的 M2 起。
+> 进度标记:[x] 完成 / [ ] 待办 / [~] 进行中。数据记录在 `results/`(gitignore)
+> 与 `EXPERIENCE.md`。
+
+## 指导思想(摘自建议文档,按优先级落地)
+
+1. **官方 Simulator 是唯一 Ground Truth**:不自实现规则,所有筛选结论必须
+   来自 `kaggle_environments` 真实对局。
+2. **目标函数以胜率优先**:\(P(Cash_{self} > Cash_{opp})\) 为主指标,
+   平均分差为辅,不只看最终现金。
+3. **策略池 + 联赛筛选**:先设计多风格策略(单作物循环/瓜冲/扩张/动物
+   /市场择时),用循环联赛自动淘汰。
+4. **参数进化**:对关键阈值做变异/网格扫描(原计划 M6 的阈值扫描提前,
+   作为常规筛选手段)。
+5. **宏观分期策略**:Day 0–3 现金流 → Day 4–10 生产体系 → Day 10–20
+   扩张 → Day 20–30 清仓,逐步替换"逐回合贪心"。
+6. **RL 后置**:先用搜索/进化得到高质量策略,再考虑模仿学习微调
+   (可选,回到 main 分支合并时评估)。
+
+## 阶段
+
+### E1 实验基础设施 [x]
+- [x] `agent/strategies.py`:策略注册表,策略 = 无状态 `agent(obs)` 工厂
+- [x] `scripts/experiments.py`:联赛 runner(全配对 × 双向 × N 局),
+      输出 胜率 / Elo / 平均金币 / 平均分差,明细存 `results/league_*.csv`
+- [x] 本分支 `main_dev.py` 置 `USE_RL=False`(启发式为唯一决策层)
+
+### E2 策略池首版 [x]
+- [x] 参数化单作物循环:`make_loop_agent(crop, sell_cap)`
+- [x] 五个变体入池:`wheat_loop` / `carrot_loop` / `tomato_loop` /
+      `strawberry_loop` / `melon_rush`
+- [x] 内建对手可入池:`random` / `starter` / `pass`
+
+### E3 冒烟联赛 [~]
+- [x] 小规模跑通管线(3 策略 × 1 局)验证正确性,约 4s/局(720 步)
+- 首轮数据(每对 1 局,720 步):**melon_rush 4/4 胜 均 20744** >
+      wheat_loop 2/4 胜 均 5879 > random(0 金币)。瓜冲无对手压力下收益远超小麦,
+      但需对 starter 与满池复验(教程基线仅 6099,差异待析)
+- [ ] 完整池循环联赛(每对 >= 3 局),产出首份排行基线
+
+### M2 种植核心(原计划,以策略变体形式实现) [ ]
+- [ ] `agent/planner.py`:作物评估(期望利润/地日 + 市场冲击惩罚),
+      多作物轮作 → 入池为 `value_crop_mix` 变体
+- [ ] 施肥策略:剩余收益窗口 >= 2 天且当日浇水时施肥 → `fertilized` 变体
+- [ ] `agent/market.py`:分批出售 + 持有/出售阈值 → 与 `sell_cap` 参数联动
+- 验收:联赛中对 `wheat_loop` 胜率显著 > 50%
+
+### M3 规模化(任务池 + 雇工 + 买地) [ ]
+- [ ] `agent/tasks.py`:全局任务池与贪心分配(农民 + 雇工)
+- [ ] 雇工/买地决策 → `expansion` 变体入池
+- 验收:联赛榜首更替为扩张型变体,或给出否定证据
+
+### M4 动物体系 [ ]
+- [ ] 建舍(免费动作)→ 放鹅 → 饲料闭环 → 肥料自产
+- [ ] `animal_loop` 变体入池
+
+### M5 市场智能 [ ]
+- [ ] 价格历史追踪与边际影响估计、自适应出售上限、末期清仓
+- [ ] 对手路线感知(公开状态推断对手供给,择机错峰卖出)——建议文档
+      "Opponent Modeling"的轻量落地
+
+### E4 参数进化 [ ]
+- [ ] 对榜首策略的阈值做变异/网格扫描(sell_cap、雇工缺口、买地时机等)
+- [ ] 保留 → 变异 → 再联赛的循环,记录谱系
+
+### E5 选型与交付 [ ]
+- [ ] 以联赛胜率 + 对 starter 稳健性选定最终策略
+- [ ] 回迁 `main_dev.py` → 重新打包顶层 `main.py` → 提交(记入 `RESULT.md`)
+
+## 运行命令
+
+```powershell
+# 冒烟联赛(3 策略 × 每对 1 局)
+python scripts/experiments.py --pool wheat_loop,melon_rush,random --games 1
+
+# 全池循环联赛
+python scripts/experiments.py --games 3
+
+# 单策略对局(复用 M1 工具)
+python scripts/run_local.py --opponent starter --games 3
+```
+
+## 与主线的关系
+
+- 本分支产物(最优启发式)最终以打包提交形式合回 `main`;
+- `main` 分支的 RL 交付(4504)作为对照基线:若启发式联赛榜首在
+  720 步配对评估中显著超过它,则切换交付策略,否则两路线融合
+  (专家轨迹克隆,建议文档第 11 条)。

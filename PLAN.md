@@ -1,6 +1,8 @@
 # Kaggriculture Agent 实施计划
 
 > 进度标记:[x] 完成 / [ ] 待办 / [~] 进行中。验收数据记录在 EXPERIENCE.md。
+> 分支 `m2-strategy-search` 另有 `PLAN-EXPERIMENTS.md`:暂关 RL,以官方
+> Simulator 联赛筛选启发式策略,开发主轴仍从本计划 M2 开始。
 
 ## 目标
 

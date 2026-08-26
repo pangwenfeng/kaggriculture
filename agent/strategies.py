@@ -1,0 +1,119 @@
+# -*- coding: utf-8 -*-
+"""Strategy pool for simulator experiments (m2-strategy-search branch).
+
+Each strategy is a plain ``agent(obs)`` factory so experiments.py can pit
+any pair against each other in the official simulator. All strategies here
+share the M1 "plant -> water -> harvest -> sell" skeleton but differ in the
+parameters that matter economically (crop choice, sell cap, ...). Richer
+styles (expansion / animals / market timing) join the pool as the M2+
+modules land.
+
+Design rule: strategies must be stateless across games (no module-level
+memory), never raise, and only communicate through GameState.
+"""
+
+from agent.config import CROPS, DEFAULT_SELL_CAP
+from agent.state import parse
+
+
+def _step_toward(pos, target):
+    """One grid step from pos toward target (Manhattan)."""
+    fx, fy = pos
+    tx, ty = target
+    if fx > tx:
+        return "WEST"
+    if fx < tx:
+        return "EAST"
+    if fy > ty:
+        return "NORTH"
+    if fy < ty:
+        return "SOUTH"
+    return None
+
+
+def _is_ripe(gs, tile):
+    """Yield available and crop old enough (first_yield_day gate)."""
+    return (tile.get("yield_units", 0) > 0 and
+            gs.day - tile["planted_day"] >= CROPS[tile["crop"]]["first_yield_day"])
+
+
+def _farmer_action(gs, crop):
+    """Single-crop loop: plant -> water -> harvest, else walk to target."""
+    fx, fy = gs.farmer_pos
+    tile = gs.tile_at(fx, fy)
+
+    if tile is None and gs.seeds.get(crop, 0) > 0:
+        return ["PLANT", crop]
+
+    if isinstance(tile, dict) and tile.get("kind") == "PLANT":
+        if _is_ripe(gs, tile):
+            return ["HARVEST"]
+        if not tile.get("watered_today"):
+            return ["WATER"]
+
+    # Walk toward the most urgent tile: unwatered plant > ripe plant > empty.
+    target = None
+    best_key = None
+    for x, y, t in gs.iter_tiles():
+        if t is None:
+            if gs.seeds.get(crop, 0) > 0:
+                key = (2, abs(x - fx) + abs(y - fy))
+            else:
+                continue
+        elif isinstance(t, dict) and t.get("kind") == "PLANT":
+            if not t.get("watered_today"):
+                key = (0, abs(x - fx) + abs(y - fy))
+            elif _is_ripe(gs, t):
+                key = (1, abs(x - fx) + abs(y - fy))
+            else:
+                continue
+        else:
+            continue
+        if best_key is None or key < best_key:
+            best_key = key
+            target = (x, y)
+
+    if target:
+        step = _step_toward((fx, fy), target)
+        if step:
+            return [step]
+    return ["PASS"]
+
+
+def _market_orders(gs, crop, sell_cap):
+    """Keep one seed stocked, sell the shed product in capped batches."""
+    orders = []
+    if gs.seeds.get(crop, 0) == 0 and gs.money >= CROPS[crop]["seed"]:
+        orders.append(["BUY_SEED", crop, 1])
+    in_shed = gs.shed.get(crop, 0)
+    if in_shed > 0:
+        orders.append(["SELL", crop, min(in_shed, sell_cap)])
+    return orders
+
+
+def make_loop_agent(crop, sell_cap=DEFAULT_SELL_CAP):
+    """Factory: single-crop loop agent with the given parameters."""
+    def agent(obs):
+        try:
+            gs = parse(obs)
+            return {
+                "farmer": _farmer_action(gs, crop),
+                "hands": [],
+                "market": _market_orders(gs, crop, sell_cap),
+            }
+        except Exception:
+            return {"farmer": ["PASS"], "hands": [], "market": []}
+
+    agent.__name__ = f"loop_{crop.lower()}_{sell_cap}"
+    return agent
+
+
+# Strategy registry: name -> agent(obs) callable. experiments.py may also
+# race these against kaggle_environments built-ins ("random", "starter").
+STRATEGIES = {
+    "wheat_loop": make_loop_agent("WHEAT"),
+    "carrot_loop": make_loop_agent("CARROT"),
+    "tomato_loop": make_loop_agent("TOMATO"),
+    "strawberry_loop": make_loop_agent("STRAWBERRY"),
+    "melon_rush": make_loop_agent("MELON"),
+}

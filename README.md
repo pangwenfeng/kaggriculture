@@ -23,7 +23,8 @@ kaggriculture/
 │   ├── market.py           # 价格追踪/分批出售/买入决策(里程碑 2/5)
 │   ├── planner.py          # 作物评估/施肥/雇工/买地(里程碑 2/3)
 │   ├── animals.py          # 动物养殖与肥料内循环(里程碑 4)
-│   └── tasks.py            # 任务池 + 多单位调度(里程碑 3)
+│   ├── tasks.py            # 任务池 + 多单位调度(里程碑 3)
+│   └── strategies.py       # 策略池注册表(联赛实验用,分支 m2-strategy-search)
 ├── rl/                     # 强化学习模块(里程碑 8)
 │   ├── action_space.py     # 15 维 MultiDiscrete 宏动作布局
 │   ├── features.py         # 观测 -> 68 维特征
@@ -39,8 +40,11 @@ kaggriculture/
 │   ├── run_local.py        # 本地对局评估
 │   ├── train_rl.py         # PPO 课程训练(96→240→720,支持 --bc 热启动)
 │   ├── eval_rl.py          # 模型评估,对比启发式基线
+│   ├── experiments.py      # 联赛式策略筛选(分支 m2-strategy-search)
 │   └── build_submission.py # 内联打包,输出顶层 main.py
 ├── PLAN.md                 # 里程碑计划与进度
+├── PLAN-EXPERIMENTS.md     # 启发式实验分支计划(联赛筛选路线)
+├── ChatGPT_SUGGESTION.md   # 策略路线建议(离线仿真/策略池/进化)
 ├── EXPERIENCE.md           # 实测数据与迭代优化日志
 ├── RESULT.md               # Kaggle 排行榜提交结果记录
 ├── Getting_Started.md      # 官方教程解析

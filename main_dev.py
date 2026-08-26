@@ -24,7 +24,10 @@ from agent.state import parse
 _MEM = {}
 
 # RL wiring: lazily loaded once; None means "fall back to heuristic".
-USE_RL = True
+# Disabled on the m2-strategy-search branch: this line of work screens
+# heuristic strategies via simulator experiments first (see
+# PLAN-EXPERIMENTS.md); the RL deliverable stays on main as reference.
+USE_RL = False
 _RL = None  # (policy, build_features, execute) or None
 _RL_TRIED = False
 # build_submission.py replaces this with the exported weights JSON text so
