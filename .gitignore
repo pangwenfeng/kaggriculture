@@ -67,6 +67,10 @@ rl/logs/
 # Legacy packaging output directory (no longer used)
 dist/
 
+# Submission zip bundles and local evaluation results (regenerable)
+/*.zip
+results/
+
 # Logs & temp files
 *.log
 *.tmp
