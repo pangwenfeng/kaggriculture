@@ -112,3 +112,9 @@ FEED_BUFFER_DAYS = 2
 
 # Fertilizer: buy at market when price <= base * factor and cash is ample.
 FERT_BUY_FACTOR = 1.0
+
+# Crop mix (planner.py): keep at least this fraction of planted tiles on
+# fast crops (first_yield_day <= FAST_CROP_MAX_DAYS) so early cash flow
+# never dries up while long-maturity value crops ripen.
+FAST_CROP_MAX_DAYS = 3
+FAST_CROP_MIN_RATIO = 0.35

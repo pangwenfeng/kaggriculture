@@ -12,7 +12,8 @@ Design rule: strategies must be stateless across games (no module-level
 memory), never raise, and only communicate through GameState.
 """
 
-from agent.config import CROPS, DEFAULT_SELL_CAP
+from agent import market, planner
+from agent.config import BASE_PRICES, CROPS, DEFAULT_SELL_CAP, SHED_ACCESS_TILES
 from agent.state import parse
 
 
@@ -108,6 +109,101 @@ def make_loop_agent(crop, sell_cap=DEFAULT_SELL_CAP):
     return agent
 
 
+# ---------------------------------------------------------------------------
+# M2 variant: planner-driven crop rotation + fertilizer + market module
+# ---------------------------------------------------------------------------
+def _fert_price(gs):
+    return gs.prices.get("FERTILIZER", BASE_PRICES["FERTILIZER"])
+
+
+def _fertilize_targets(gs, fert_price):
+    """Watered plants whose remaining window pays for a bag."""
+    return [(x, y) for x, y, t in gs.iter_tiles()
+            if isinstance(t, dict) and t.get("kind") == "PLANT"
+            and t.get("watered_today")
+            and planner.should_fertilize(gs, t, fert_price)]
+
+
+def _mix_farmer_action(gs):
+    """M2 farmer: rotate into the best-scored held seed, keep plants
+    watered, fertilize when economic, fetch bags from the shed when idle."""
+    inv = gs.inventories[0] if gs.inventories else {}
+    carry_fert = inv.get("FERTILIZER", 0)
+    fert_price = _fert_price(gs)
+    fx, fy = gs.farmer_pos
+    tile = gs.tile_at(fx, fy)
+
+    if isinstance(tile, dict) and tile.get("kind") == "PLANT":
+        if _is_ripe(gs, tile):
+            return ["HARVEST"]
+        if not tile.get("watered_today"):
+            return ["WATER"]
+        if carry_fert > 0 and planner.should_fertilize(gs, tile, fert_price):
+            return ["FERTILIZE"]
+
+    held_seeds = [c for c, n in gs.seeds.items() if n > 0]
+    plant_crop = planner.plant_choice(gs, held_seeds)
+
+    if tile is None and plant_crop:
+        return ["PLANT", plant_crop]
+
+    # Walk toward the most urgent tile: unwatered > ripe > fertilizable
+    # (only while carrying bags) > empty (only while holding seeds).
+    target = None
+    best_key = None
+    for x, y, t in gs.iter_tiles():
+        if isinstance(t, dict) and t.get("kind") == "PLANT":
+            if not t.get("watered_today"):
+                key = (0, abs(x - fx) + abs(y - fy))
+            elif _is_ripe(gs, t):
+                key = (1, abs(x - fx) + abs(y - fy))
+            elif carry_fert > 0 and planner.should_fertilize(gs, t, fert_price):
+                key = (2, abs(x - fx) + abs(y - fy))
+            else:
+                continue
+        elif t is None and plant_crop:
+            key = (3, abs(x - fx) + abs(y - fy))
+        else:
+            continue
+        if best_key is None or key < best_key:
+            best_key = key
+            target = (x, y)
+    if target:
+        step = _step_toward((fx, fy), target)
+        if step:
+            return [step]
+
+    # Idle with fertilizer in the shed and worthwhile targets: fetch bags.
+    if (carry_fert == 0 and gs.shed.get("FERTILIZER", 0) > 0
+            and _fertilize_targets(gs, fert_price)):
+        if (fx, fy) in SHED_ACCESS_TILES:
+            return ["PICKUP", "FERTILIZER",
+                    min(2, gs.shed["FERTILIZER"])]
+        shed_tile = min(SHED_ACCESS_TILES,
+                        key=lambda p: abs(p[0] - fx) + abs(p[1] - fy))
+        step = _step_toward((fx, fy), shed_tile)
+        if step:
+            return [step]
+    return ["PASS"]
+
+
+def make_value_mix_agent():
+    """Factory: M2 value-crop mix (planner + fertilizer + market module)."""
+    def agent(obs):
+        try:
+            gs = parse(obs)
+            return {
+                "farmer": _mix_farmer_action(gs),
+                "hands": [],
+                "market": market.market_orders(gs),
+            }
+        except Exception:
+            return {"farmer": ["PASS"], "hands": [], "market": []}
+
+    agent.__name__ = "value_crop_mix"
+    return agent
+
+
 # Strategy registry: name -> agent(obs) callable. experiments.py may also
 # race these against kaggle_environments built-ins ("random", "starter").
 STRATEGIES = {
@@ -116,4 +212,5 @@ STRATEGIES = {
     "tomato_loop": make_loop_agent("TOMATO"),
     "strawberry_loop": make_loop_agent("STRAWBERRY"),
     "melon_rush": make_loop_agent("MELON"),
+    "value_crop_mix": make_value_mix_agent(),
 }
