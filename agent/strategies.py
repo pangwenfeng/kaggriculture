@@ -12,7 +12,7 @@ Design rule: strategies must be stateless across games (no module-level
 memory), never raise, and only communicate through GameState.
 """
 
-from agent import market, planner, tasks
+from agent import animals, market, planner, tasks
 from agent.config import BASE_PRICES, CROPS, DEFAULT_SELL_CAP, SHED_ACCESS_TILES
 from agent.state import parse
 
@@ -303,6 +303,28 @@ def make_expansion_agent():
     return agent
 
 
+# ---------------------------------------------------------------------------
+# M4 variant: value-crop mix + goose flock tended by one dedicated hand
+# ---------------------------------------------------------------------------
+def make_animal_mix_agent():
+    """Factory: M2 mix farmer + dedicated animal hand + animal market."""
+    def agent(obs):
+        try:
+            gs = parse(obs)
+            hands = [animals.animal_hand_action(gs, pos, i + 1)
+                     for i, pos in enumerate(gs.hand_positions)]
+            return {
+                "farmer": _mix_farmer_action(gs),
+                "hands": hands,
+                "market": animals.animal_mix_market_orders(gs),
+            }
+        except Exception:
+            return {"farmer": ["PASS"], "hands": [], "market": []}
+
+    agent.__name__ = "animal_mix"
+    return agent
+
+
 # Strategy registry: name -> agent(obs) callable. experiments.py may also
 # race these against kaggle_environments built-ins ("random", "starter").
 STRATEGIES = {
@@ -313,4 +335,5 @@ STRATEGIES = {
     "melon_rush": make_loop_agent("MELON"),
     "value_crop_mix": make_value_mix_agent(),
     "expansion": make_expansion_agent(),
+    "animal_mix": make_animal_mix_agent(),
 }

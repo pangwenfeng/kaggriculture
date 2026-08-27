@@ -6,12 +6,14 @@ action assembly. Two decision layers are available:
 1. RL policy (rl/policy_np.py): a small MLP trained with PPO emits macro
    actions; rl/executor.py expands them into raw game actions. Requires
    rl/rl_weights.json (exported numpy weights).
-2. M2 value-crop mix heuristic (agent/planner + agent/market): planner-
-   driven crop rotation under a harvest-time price model with opponent
-   exposure, marginal-revenue sell caps and fertilizer windows. Selected
-   by the m2-strategy-search league (best average coins, see
+2. M2+M4 animal-mix heuristic (agent/planner + agent/market +
+   agent/animals): planner-driven crop rotation under a harvest-time
+   price model with opponent exposure, marginal-revenue sell caps and
+   fertilizer windows, plus a goose flock (egg + daily fertilizer)
+   tended by one dedicated hired hand. Selected by the
+   m2-strategy-search league (100% win rate, best average coins, see
    PLAN-EXPERIMENTS.md); the wheat loop below remains the last-resort
-   fallback when the M2 modules are unavailable.
+   fallback when the heuristic modules are unavailable.
 
 agent(obs) never raises: any failure degrades to the next layer, and the
 final fallback is PASS.
@@ -78,12 +80,12 @@ def _rl_action(obs, gs):
 
 
 def _m2_action(gs):
-    """M2 value-crop mix (league-selected): planner rotation + fertilizer
-    windows + marginal-revenue market module. Returns None to fall back to
-    the wheat skeleton when the M2 modules are unavailable (e.g. the
-    packaged single-file build without the inlined modules)."""
+    """Animal mix (league-selected): M2 value-crop mix farmer + dedicated
+    goose-flock hand + animal market module. Returns None to fall back to
+    the wheat skeleton when the heuristic modules are unavailable (e.g.
+    the packaged single-file build without the inlined modules)."""
+    from agent.animals import animal_hand_action, animal_mix_market_orders
     from agent.planner import plant_choice, should_fertilize
-    from agent.market import market_orders
 
     inv = gs.inventories[0] if gs.inventories else {}
     carry_fert = inv.get("FERTILIZER", 0)
@@ -154,8 +156,9 @@ def _m2_action(gs):
                 farmer = ["PASS"]
     return {
         "farmer": farmer,
-        "hands": [],
-        "market": market_orders(gs),
+        "hands": [animal_hand_action(gs, pos, i + 1)
+                  for i, pos in enumerate(gs.hand_positions)],
+        "market": animal_mix_market_orders(gs),
     }
 
 

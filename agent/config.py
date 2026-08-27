@@ -110,6 +110,13 @@ MAX_HIRES_PER_DAY = 6
 FIRST_GOOSE_DAY = 4
 # Keep at least this many days of wheat feed per animal in shed+inventory.
 FEED_BUFFER_DAYS = 2
+# Geese pay back fastest (egg daily + 1 fertilizer/day per animal vs 1
+# wheat feed): keep a small fixed flock tended by one dedicated hand.
+ANIMAL_TARGET_COUNT = 2
+# Don't buy animals below cost + this reserve (feed/setup buffer).
+ANIMAL_CASH_RESERVE = 600
+# Stop buying animals from this day on (payback needs ~3 net days).
+ANIMAL_BUY_HORIZON = 24
 
 # Fertilizer: buy at market when price <= base * factor and cash is ample.
 FERT_BUY_FACTOR = 1.0
