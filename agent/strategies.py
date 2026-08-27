@@ -12,7 +12,7 @@ Design rule: strategies must be stateless across games (no module-level
 memory), never raise, and only communicate through GameState.
 """
 
-from agent import market, planner
+from agent import market, planner, tasks
 from agent.config import BASE_PRICES, CROPS, DEFAULT_SELL_CAP, SHED_ACCESS_TILES
 from agent.state import parse
 
@@ -204,6 +204,105 @@ def make_value_mix_agent():
     return agent
 
 
+# ---------------------------------------------------------------------------
+# M3 variant: expansion (task pool + hired hands + land buys)
+# ---------------------------------------------------------------------------
+def _hand_action(gs, pos, jobs, unit_index):
+    """One hired hand: tend the tile it stands on, else walk to its job.
+
+    Hands never fertilize or fetch bags (the farmer owns that loop); their
+    carried harvest auto-drops at the shed at end of day.
+    """
+    hx, hy = pos
+    tile = gs.tile_at(hx, hy)
+    if isinstance(tile, dict) and tile.get("kind") == "PLANT":
+        if _is_ripe(gs, tile):
+            return ["HARVEST"]
+        if not tile.get("watered_today"):
+            return ["WATER"]
+
+    held_seeds = [c for c, n in gs.seeds.items() if n > 0]
+    plant_crop = planner.plant_choice(gs, held_seeds)
+    if tile is None and plant_crop:
+        return ["PLANT", plant_crop]
+
+    job = tasks.best_job(gs, (hx, hy), jobs, unit_index=unit_index)
+    if job:
+        step = _step_toward((hx, hy), (job[1], job[2]))
+        if step:
+            return [step]
+    return ["PASS"]
+
+
+def _expansion_farmer_action(gs, jobs):
+    """Farmer in expansion mode: same standing-tile logic as the M2 mix,
+    but walking targets come from the shared task pool so farmer and hands
+    spread out instead of chasing the same tile."""
+    inv = gs.inventories[0] if gs.inventories else {}
+    carry_fert = inv.get("FERTILIZER", 0)
+    fert_price = _fert_price(gs)
+    fx, fy = gs.farmer_pos
+    tile = gs.tile_at(fx, fy)
+
+    if isinstance(tile, dict) and tile.get("kind") == "PLANT":
+        if _is_ripe(gs, tile):
+            return ["HARVEST"]
+        if not tile.get("watered_today"):
+            return ["WATER"]
+        if carry_fert > 0 and planner.should_fertilize(gs, tile, fert_price):
+            return ["FERTILIZE"]
+
+    held_seeds = [c for c, n in gs.seeds.items() if n > 0]
+    plant_crop = planner.plant_choice(gs, held_seeds)
+    if tile is None and plant_crop:
+        return ["PLANT", plant_crop]
+
+    # Fertilize jobs belong to the farmer: extend the pool while carrying.
+    pool = list(jobs)
+    if carry_fert > 0:
+        pool += [(2, x, y, "FERTILIZE")
+                 for x, y in _fertilize_targets(gs, fert_price)]
+        pool.sort()
+    job = tasks.best_job(gs, (fx, fy), pool, unit_index=0)
+    if job:
+        step = _step_toward((fx, fy), (job[1], job[2]))
+        if step:
+            return [step]
+
+    # Idle with fertilizer in the shed and worthwhile targets: fetch bags.
+    if (carry_fert == 0 and gs.shed.get("FERTILIZER", 0) > 0
+            and _fertilize_targets(gs, fert_price)):
+        if (fx, fy) in SHED_ACCESS_TILES:
+            return ["PICKUP", "FERTILIZER",
+                    min(2, gs.shed["FERTILIZER"])]
+        shed_tile = min(SHED_ACCESS_TILES,
+                        key=lambda p: abs(p[0] - fx) + abs(p[1] - fy))
+        step = _step_toward((fx, fy), shed_tile)
+        if step:
+            return [step]
+    return ["PASS"]
+
+
+def make_expansion_agent():
+    """Factory: M3 expansion (task pool + hires + land buys)."""
+    def agent(obs):
+        try:
+            gs = parse(obs)
+            jobs = tasks.collect_jobs(gs)
+            hands = [_hand_action(gs, pos, jobs, i + 1)
+                     for i, pos in enumerate(gs.hand_positions)]
+            return {
+                "farmer": _expansion_farmer_action(gs, jobs),
+                "hands": hands,
+                "market": market.expansion_market_orders(gs),
+            }
+        except Exception:
+            return {"farmer": ["PASS"], "hands": [], "market": []}
+
+    agent.__name__ = "expansion"
+    return agent
+
+
 # Strategy registry: name -> agent(obs) callable. experiments.py may also
 # race these against kaggle_environments built-ins ("random", "starter").
 STRATEGIES = {
@@ -213,4 +312,5 @@ STRATEGIES = {
     "strawberry_loop": make_loop_agent("STRAWBERRY"),
     "melon_rush": make_loop_agent("MELON"),
     "value_crop_mix": make_value_mix_agent(),
+    "expansion": make_expansion_agent(),
 }

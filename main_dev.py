@@ -6,10 +6,15 @@ action assembly. Two decision layers are available:
 1. RL policy (rl/policy_np.py): a small MLP trained with PPO emits macro
    actions; rl/executor.py expands them into raw game actions. Requires
    rl/rl_weights.json (exported numpy weights).
-2. Heuristic skeleton (below): the M1 wheat loop, kept as fallback.
+2. M2 value-crop mix heuristic (agent/planner + agent/market): planner-
+   driven crop rotation under a harvest-time price model with opponent
+   exposure, marginal-revenue sell caps and fertilizer windows. Selected
+   by the m2-strategy-search league (best average coins, see
+   PLAN-EXPERIMENTS.md); the wheat loop below remains the last-resort
+   fallback when the M2 modules are unavailable.
 
-agent(obs) never raises: any failure degrades to the heuristic layer, and
-a heuristic failure degrades to PASS.
+agent(obs) never raises: any failure degrades to the next layer, and the
+final fallback is PASS.
 
 Lives at the repository top level because the competition requires a
 root-level main.py defining agent(obs); strategy modules stay in agent/.
@@ -17,7 +22,7 @@ root-level main.py defining agent(obs); strategy modules stay in agent/.
 
 import os
 
-from agent.config import CROPS, DEFAULT_SELL_CAP
+from agent.config import CROPS, DEFAULT_SELL_CAP, SHED_ACCESS_TILES
 from agent.state import parse
 
 # Cross-turn memory (reset at the start of every episode).
@@ -70,6 +75,88 @@ def _rl_action(obs, gs):
     macro = policy.act(build_features(obs))
     action, _meta = execute(gs, macro)
     return action
+
+
+def _m2_action(gs):
+    """M2 value-crop mix (league-selected): planner rotation + fertilizer
+    windows + marginal-revenue market module. Returns None to fall back to
+    the wheat skeleton when the M2 modules are unavailable (e.g. the
+    packaged single-file build without the inlined modules)."""
+    from agent.planner import plant_choice, should_fertilize
+    from agent.market import market_orders
+
+    inv = gs.inventories[0] if gs.inventories else {}
+    carry_fert = inv.get("FERTILIZER", 0)
+    fert_price = gs.prices.get("FERTILIZER", 100)
+    fx, fy = gs.farmer_pos
+    tile = gs.tile_at(fx, fy)
+
+    if isinstance(tile, dict) and tile.get("kind") == "PLANT":
+        if (tile.get("yield_units", 0) > 0 and
+                gs.day - tile["planted_day"] >=
+                CROPS[tile["crop"]]["first_yield_day"]):
+            farmer = ["HARVEST"]
+        elif not tile.get("watered_today"):
+            farmer = ["WATER"]
+        elif (carry_fert > 0 and
+              should_fertilize(gs, tile, fert_price)):
+            farmer = ["FERTILIZE"]
+        else:
+            farmer = None
+    else:
+        farmer = None
+
+    if farmer is None:
+        held_seeds = [c for c, n in gs.seeds.items() if n > 0]
+        plant_crop = plant_choice(gs, held_seeds)
+        if tile is None and plant_crop:
+            farmer = ["PLANT", plant_crop]
+        else:
+            fert_targets = [
+                (x, y) for x, y, t in gs.iter_tiles()
+                if isinstance(t, dict) and t.get("kind") == "PLANT"
+                and t.get("watered_today")
+                and should_fertilize(gs, t, fert_price)]
+            target, best_key = None, None
+            for x, y, t in gs.iter_tiles():
+                if isinstance(t, dict) and t.get("kind") == "PLANT":
+                    ripe = (t.get("yield_units", 0) > 0 and
+                            gs.day - t["planted_day"] >=
+                            CROPS[t["crop"]]["first_yield_day"])
+                    if not t.get("watered_today"):
+                        key = (0, abs(x - fx) + abs(y - fy))
+                    elif ripe:
+                        key = (1, abs(x - fx) + abs(y - fy))
+                    elif carry_fert > 0 and \
+                            should_fertilize(gs, t, fert_price):
+                        key = (2, abs(x - fx) + abs(y - fy))
+                    else:
+                        continue
+                elif t is None and plant_crop:
+                    key = (3, abs(x - fx) + abs(y - fy))
+                else:
+                    continue
+                if best_key is None or key < best_key:
+                    best_key, target = key, (x, y)
+            if target:
+                farmer = [_step_toward((fx, fy), target)]
+            elif (carry_fert == 0 and gs.shed.get("FERTILIZER", 0) > 0
+                  and fert_targets):
+                if (fx, fy) in SHED_ACCESS_TILES:
+                    farmer = ["PICKUP", "FERTILIZER",
+                              min(2, gs.shed["FERTILIZER"])]
+                else:
+                    shed_tile = min(
+                        SHED_ACCESS_TILES,
+                        key=lambda p: abs(p[0] - fx) + abs(p[1] - fy))
+                    farmer = [_step_toward((fx, fy), shed_tile)]
+            else:
+                farmer = ["PASS"]
+    return {
+        "farmer": farmer,
+        "hands": [],
+        "market": market_orders(gs),
+    }
 
 
 def _reset():
@@ -162,6 +249,10 @@ def agent(obs):
             rl_action = None
         if rl_action is not None:
             return rl_action
+        try:
+            return _m2_action(gs)
+        except Exception:
+            pass
         return {
             "farmer": _farmer_action(gs),
             "hands": [],

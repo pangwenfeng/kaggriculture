@@ -2,9 +2,10 @@
 """Build a single self-contained main.py (repo top level) for Kaggle submission.
 
 Reads the development agent source from main_dev.py and inlines (in
-dependency order): agent/config, agent/state, rl/action_space,
-rl/policy_np, rl/features, rl/executor, main_dev; strips project-internal
-imports; embeds the exported RL weights JSON into _EMBEDDED_WEIGHTS.
+dependency order): agent/config, agent/state, agent/planner,
+agent/market, rl/action_space, rl/policy_np, rl/features, rl/executor,
+main_dev; strips project-internal imports; embeds the exported RL weights
+JSON into _EMBEDDED_WEIGHTS.
 
 The packaged file overwrites the top-level main.py so it can be submitted
 directly (`kaggle competitions submit kaggriculture -f main.py`).
@@ -28,6 +29,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODULES = [
     os.path.join("agent", "config.py"),
     os.path.join("agent", "state.py"),
+    os.path.join("agent", "planner.py"),
+    os.path.join("agent", "market.py"),
     os.path.join("rl", "action_space.py"),
     os.path.join("rl", "policy_np.py"),
     os.path.join("rl", "features.py"),

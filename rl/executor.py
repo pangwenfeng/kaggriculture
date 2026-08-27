@@ -194,7 +194,7 @@ def _shed_access_reachable(gs):
     return [(x, y) for (x, y) in SHED_ACCESS_TILES if gs.is_unlocked(x, y)]
 
 
-def _farmer_action(gs, macro, crop_idx, seed_orders):
+def _rl_farmer_action(gs, macro, crop_idx, seed_orders):
     """Return (farmer_action, wasted) for the given macro head."""
     pos = gs.farmer_pos
     tile = gs.tile_at(*pos)
@@ -266,7 +266,7 @@ def _farmer_action(gs, macro, crop_idx, seed_orders):
 # ---------------------------------------------------------------------------
 # Market / ops expansion
 # ---------------------------------------------------------------------------
-def _sell_orders(gs, action):
+def _rl_sell_orders(gs, action):
     orders = []
     for idx, product in enumerate(PRODUCTS_ORDER):
         level = int(action[IDX_SELL_START + idx])
@@ -375,12 +375,12 @@ def execute(gs, action):
     if macro == FARM_MAINTAIN and gs.seeds.get("WHEAT", 0) == 0 \
             and gs.money >= CROPS["WHEAT"]["seed"]:
         seed_orders.append(["BUY_SEED", "WHEAT", 1])
-    farmer, wasted = _farmer_action(gs, macro, crop_idx, seed_orders)
+    farmer, wasted = _rl_farmer_action(gs, macro, crop_idx, seed_orders)
     farmer = _maybe_place_animal(gs, farmer)
     farmer = _pickup_waiting_animal(gs, farmer)
     farmer = _maybe_build(gs, action, farmer)
 
-    orders = seed_orders + _ops_orders(gs, action) + _sell_orders(gs, action)
+    orders = seed_orders + _ops_orders(gs, action) + _rl_sell_orders(gs, action)
     orders = orders[:_MAX_MARKET_ORDERS]
 
     return ({"farmer": farmer, "hands": [], "market": orders},

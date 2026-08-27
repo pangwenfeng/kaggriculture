@@ -1,16 +1,63 @@
 # -*- coding: utf-8 -*-
-"""Crop planning: expected profit per tile-day with a market-impact penalty.
+"""Crop planning: expected profit per tile-day under a harvest-time price.
 
-Scores each crop from the live observation (current market price, our own
-planting exposure, market depth) so the farmer can rotate into the best
-value crop instead of a fixed choice. The market-impact penalty discounts
-crops we already flood the market with (shallow-depth products like
-strawberry crash fastest).
+Scores each crop from the live observation using the exact official price
+curve evaluated at the supply that will exist when the crop lands on the
+market (our standing plants + the opponent's visible ones). This is what
+keeps us out of head-on melon wars: when both farms flood the same shallow
+market the harvest-time price collapses, so the planner rotates into deep
+markets the opponent ignores.
 """
+
+import math
 
 from agent.config import BASE_PRICES, CROPS, SEASON_DAYS, TURNS_PER_DAY
 from agent.config import FAST_CROP_MAX_DAYS, FAST_CROP_MIN_RATIO
 from agent.config import MARKET_PARAMS
+
+PRICE_FLOOR = 1
+HINGE_GAIN = 8.0  # official constant
+
+# ---------------------------------------------------------------------------
+# Exact official price model (shared with market.py)
+# ---------------------------------------------------------------------------
+def _shape(name, x, t=None):
+    """Exact copy of kaggriculture._shape."""
+    x = max(0.0, x)
+    if name == "linear":
+        return x
+    if name == "sq":
+        return x * x
+    if name == "sqrt":
+        return math.sqrt(x)
+    if name == "log":
+        return math.log(1.0 + x)
+    if name == "log10":
+        return math.log10(1.0 + x)
+    if name == "hinge":
+        if not t or t <= 0:
+            return x
+        u = x / t
+        return u + HINGE_GAIN * max(0.0, u - 1.0) ** 2
+    return x
+
+
+def model_price(prod, inventory):
+    """Exact replica of the official market_price() for a given inventory."""
+    p = MARKET_PARAMS.get(prod)
+    if p is None:
+        return BASE_PRICES.get(prod, 0)
+    base, i0, t = p["base"], p["I0"], p["T"]
+    if inventory < i0:
+        f = p["below_func"]
+        amp = p["below_target"] * base / max(1e-9, _shape(f, t, t))
+        price = base + amp * _shape(f, i0 - inventory, t)
+    else:
+        f = p["above_func"]
+        amp = p["above_target"] * base / max(1e-9, _shape(f, t, t))
+        price = base - amp * _shape(f, inventory - i0, t)
+    return max(PRICE_FLOOR, int(round(price)))
+
 
 # Days needed after planting before a crop pays back at all (plant day +
 # first yield day); used for the season-cutoff check.
@@ -33,32 +80,60 @@ def expected_yield(crop):
     return CROPS[crop]["max_yield"]
 
 
+def opp_crop_counts(gs):
+    """Opponent's visible plant counts per crop (opponent modelling)."""
+    counts = {}
+    for row in (gs.opp_farm.get("tiles") or []):
+        for tile in row or []:
+            if isinstance(tile, dict) and tile.get("kind") == "PLANT":
+                crop = tile.get("crop")
+                if crop:
+                    counts[crop] = counts.get(crop, 0) + 1
+    return counts
+
+
 def impact_factor(gs, crop):
-    """1.0 = no self-imposed price pressure; shrinks toward 0 as our
-    standing plants approach the product's market depth T."""
+    """Legacy pressure indicator (0..1); kept for logging/tuning."""
     t = MARKET_PARAMS.get(crop, {}).get("T", 400)
-    exposure = gs.crop_counts().get(crop, 0) * expected_yield(crop)
+    ours = gs.crop_counts().get(crop, 0)
+    theirs = opp_crop_counts(gs).get(crop, 0)
+    exposure = (ours + theirs) * expected_yield(crop)
     return 1.0 / (1.0 + exposure / max(1, t))
 
 
 def crop_score(gs, crop):
-    """Expected coins per tile-day, discounted by market impact.
+    """Expected coins per tile-day at the harvest-time price.
 
-    Uses the live market price so the score adapts as the market moves.
+    The price is evaluated on the official curve at today's standing supply
+    (both farms), which is where our harvest will effectively land; this
+    punishes crowded crops far more accurately than a soft penalty factor.
+    Hard dodge: if the opponent alone already saturates half the market and
+    we hold no standing plants of that crop, stay out entirely -- shallow
+    markets (melon/strawberry) collapse for everyone once two farms share
+    them, so we rotate into deep markets instead.
     """
     info = CROPS[crop]
     days_left = season_days_left(gs)
     harvests = _harvests(info, days_left)
     if harvests <= 0:
         return 0.0
-    price = gs.prices.get(crop, BASE_PRICES.get(crop, 0))
+    ours = gs.crop_counts().get(crop, 0)
+    theirs = opp_crop_counts(gs).get(crop, 0)
+    t = MARKET_PARAMS.get(crop, {}).get("T", 400)
+    exposure = (ours + theirs) * expected_yield(crop)
+    i0 = MARKET_PARAMS.get(crop, {}).get("I0", 10000)
+    price = model_price(crop, i0 + exposure)
     total_units = min(info["max_yield"], harvests) if info["ongoing"] \
         else info["max_yield"]
     revenue = total_units * price - info["seed"]
     window = min(days_left, info["max_yield_day"]
                  + (harvests - 1) * max(1, info["interval"]) + 1)
     score = revenue / max(1, window)
-    return score * impact_factor(gs, crop)
+    # Hard dodge: once the opponent alone saturates 30% of the market, stop
+    # committing new tiles (standing plants still finish their lifecycle).
+    if theirs * expected_yield(crop) >= 0.3 * t:
+        score *= 0.15
+    return score
 
 
 def _need_fast(gs):

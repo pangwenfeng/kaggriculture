@@ -99,11 +99,12 @@ ENDGAME_DUMP_DAY = 27
 # Land expansion: buy next quadrant when money >= price + reserve and the
 # remaining season can pay it back (checked in planner.py).
 LAND_BUY_RESERVE = 800
+# Stop buying land from this day on: not enough season left to pay back.
+LAND_BUY_HORIZON = 20
 
-# Hires: hire extra hands when pending maintenance tasks exceed farmer
-# capacity by this margin (capacity-driven, refined in milestone 3).
-HIRE_TASK_MARGIN = 2
-MAX_HIRES_PER_DAY = 4
+# Hires: one hand per this many plants (daily re-hire, fibonacci cost).
+HIRE_PLANTS_PER_HAND = 5
+MAX_HIRES_PER_DAY = 6
 
 # Animals (milestone 4): first goose around this day if cash allows.
 FIRST_GOOSE_DAY = 4
@@ -117,4 +118,7 @@ FERT_BUY_FACTOR = 1.0
 # fast crops (first_yield_day <= FAST_CROP_MAX_DAYS) so early cash flow
 # never dries up while long-maturity value crops ripen.
 FAST_CROP_MAX_DAYS = 3
-FAST_CROP_MIN_RATIO = 0.35
+# E4 sweep (720-step league vs melon_rush/wheat_loop): 0.0~0.2 best
+# (~19.8k avg coins), 0.35 -> 18.8k, 0.5 -> 15.6k; keep a small floor so
+# early cash flow never fully dries up.
+FAST_CROP_MIN_RATIO = 0.2
