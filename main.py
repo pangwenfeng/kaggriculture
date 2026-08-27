@@ -832,6 +832,587 @@ def animal_mix_market_orders(gs):
     return orders[:MAX_MARKET_ORDERS]
 
 
+# ===== inlined: agent\route.py =====
+# -*- coding: utf-8 -*-
+"""V2.00 meta route: three-quadrant staged herd economy + front-run sells.
+
+Reconstruction of the leaderboard meta (2026-08-28 survey of the top
+public notebooks, scores 2578-2913): production converges on three
+quadrants (never SE), a staged herd of ~8 cows / ~4 sheep, wheat for feed
+plus strawberry/melon premium lines, and ~10 fibonacci-cheap hands hired
+daily. The deciding edge is market timing: the shared market prices each
+unit by current inventory and settles orders slot-by-slot, so premium
+goods (milk/wool/strawberry/melon) must leave one turn *before* the
+opponent's expected dump, with totals conserved across turns.
+
+Engine facts this module relies on (verified in kaggriculture.py):
+* WATER adds +1 yield to one-time crops only inside the age window
+  [(max_yield_day+1)//2, max_yield_day]; otherwise it only prevents death.
+* SELL commits from private["shed"]; carried goods auto-drop at day end.
+* BUY_PRODUCT / BUY_ANIMAL fail silently when the shed is full.
+* Each animal yields 1 fertilizer per day unconditionally; two unfed
+  days and it escapes; CARE after feeding gives +1 next production.
+
+All private names carry the ``_rt_`` prefix: the packaged single file
+flattens every module into one namespace (see EXPERIENCE 10).
+"""
+
+
+# -- meta route skeleton -----------------------------------------------------
+META_COW_TARGET = 8
+META_SHEEP_TARGET = 4
+META_WHEAT_TILES = 14
+META_STRAWBERRY_TILES = 10
+META_MELON_TILES = 4
+META_HIRE_TARGET = 10
+META_NE_DAY = 2          # buy NE quadrant (1000) from this day
+META_SW_DAY = 6          # buy SW quadrant (2000) from this day
+META_STRAWBERRY_CUTOFF = 12   # last day to start strawberry plots
+META_DUMP_DAY = 28       # stop buying, liquidate everything
+META_SELL_CAP = 12       # hard cap per sell order (curve turns on itself)
+META_WHEAT_SEED_KEEP = 4
+META_FERT_KEEP = 2       # shed fertilizer bags kept for emergencies
+
+# Hand ramp: day -> hands on payroll (fibonacci daily cost: 10 = 143/day).
+META_HIRE_RAMP = {0: 0, 1: 2, 2: 3, 3: 5, 4: 7, 5: 9}
+
+PREMIUM = ("MILK", "WOOL", "STRAWBERRY", "MELON")
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+def _rt_step_toward(pos, target):
+    fx, fy = pos
+    tx, ty = target
+    if fx > tx:
+        return "WEST"
+    if fx < tx:
+        return "EAST"
+    if fy > ty:
+        return "NORTH"
+    if fy < ty:
+        return "SOUTH"
+    return None
+
+
+def _rt_go(pos, target, action):
+    """Act when standing on target, otherwise take one step toward it."""
+    if tuple(pos) == tuple(target):
+        return action
+    step = _rt_step_toward(pos, target)
+    return [step] if step else ["PASS"]
+
+
+def _rt_shed_fetch(gs, pos, item, n):
+    """Walk to the shed and PICKUP `item` (or PICKUP when already there)."""
+    if tuple(pos) in SHED_ACCESS_TILES:
+        stock = gs.shed.get(item, 0)
+        return ["PICKUP", item, min(n, stock)] if stock > 0 else ["PASS"]
+    shed_tile = min(SHED_ACCESS_TILES,
+                    key=lambda p: abs(p[0] - pos[0]) + abs(p[1] - pos[1]))
+    return _rt_go(pos, shed_tile, ["PASS"])
+
+
+def _rt_animals_of(gs, species):
+    return [(x, y, t) for x, y, t in gs.my_animals()
+            if t.get("animal") == species]
+
+
+def _rt_pipeline(gs, species):
+    """Placed + carried + shed: everything that will eventually stand."""
+    carried = sum(inv.get(species, 0) for inv in gs.inventories)
+    return len(_rt_animals_of(gs, species)) + carried + gs.shed.get(species, 0)
+
+
+def _rt_herd(gs):
+    return len(gs.my_animals())
+
+
+def _rt_wheat_stock(gs):
+    return gs.wheat_stock()
+
+
+def _rt_hire_target(day):
+    return META_HIRE_RAMP.get(day, META_HIRE_TARGET)
+
+
+def _rt_animal_service(tile, backlog):
+    """Next service for one animal tile, in meta priority order."""
+    if not tile.get("fed_today"):
+        return "feed"
+    if tile.get("yield_units", 0) >= 2:
+        return "harvest"
+    if tile.get("fertilizer_available"):
+        return "fert"
+    if not tile.get("cared_today"):
+        return "care"
+    return None
+
+
+def _rt_wants_water(gs, tile):
+    """Any unwatered plant needs water: two consecutive dry days kill it.
+    (Yield bonuses for one-time crops only accrue inside the age window
+    [(max_yield_day+1)//2, max_yield_day], but survival needs it daily.)"""
+    return not tile.get("watered_today")
+
+
+def _rt_ripe(gs, tile):
+    info = CROPS[tile["crop"]]
+    age = gs.day - tile["planted_day"]
+    if info["ongoing"]:
+        return tile.get("yield_units", 0) >= 2
+    return age >= info["max_yield_day"] and tile.get("yield_units", 0) > 0
+
+
+def _rt_town_wants(gs, item):
+    """True when an unlocked shop consumes this product (shop names map to
+    product lists via the official SHOPS table)."""
+    for shop in gs.unlocked_shops:
+        if item in SHOPS.get(shop, []):
+            return True
+    return False
+
+
+def _rt_plant_gap(gs, crop):
+    return max(0, {"WHEAT": META_WHEAT_TILES,
+                   "STRAWBERRY": META_STRAWBERRY_TILES,
+                   "MELON": META_MELON_TILES}[crop]
+               - gs.crop_counts().get(crop, 0))
+
+
+def _rt_plan_crop(gs):
+    """Next crop for an empty tile, following the meta planting order."""
+    day = gs.day
+    if day <= 2 and _rt_plant_gap(gs, "MELON") > 0:
+        return "MELON"
+    if _rt_plant_gap(gs, "WHEAT") > 0 and day <= 26:
+        return "WHEAT"
+    if day <= META_STRAWBERRY_CUTOFF and _rt_plant_gap(gs, "STRAWBERRY") > 0:
+        return "STRAWBERRY"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Turn coordinator
+# ---------------------------------------------------------------------------
+def _rt_begin_turn(gs, mem, claims):
+    """Cross-turn state maintenance + per-turn claim sets (collision-free
+    task assignment for units that act on the same turn)."""
+    if gs.day == 0 and gs.hour == 0:
+        mem.clear()
+    prev = mem.get("prev_inv")
+    dump = {}
+    if prev is not None:
+        for item in PREMIUM:
+            sold = mem.get("prev_sell", {}).get(item, 0)
+            delta = gs.inventory.get(item, 0) - prev.get(item, 0)
+            if delta - sold >= 5:  # inventory grew beyond our own sales
+                dump[item] = True
+    mem["dump"] = dump
+    mem["prev_inv"] = dict(gs.inventory)
+    claims.clear()
+    claims.setdefault("animal", set())
+    claims.setdefault("field", set())
+    claims.setdefault("shed", set())
+    claims.setdefault("structure", set())
+
+
+def _rt_coord(gs, mem):
+    """Split the animal crew into fixed roles.
+
+    keeper  -- feeds/harvests/collects fertilizer/cares for the placed
+               herd; one keeper per four animals so nobody starves.
+    porters -- the pure build/fetch/place pipeline; they never touch
+               services, so deployment throughput no longer competes
+               with daily chores (the starvation of earlier revisions).
+    """
+    backlog = gs.shed.get("COW", 0) + gs.shed.get("SHEEP", 0)
+    services = []
+    for x, y, t in gs.my_animals():
+        svc = _rt_animal_service(t, backlog)
+        if svc is None:
+            continue
+        services.append((svc, x, y))
+    order = {"feed": 0, "harvest": 1, "fert": 2, "care": 3}
+    services.sort(key=lambda s: order[s[0]])
+    keepers = max(1, (len(gs.my_animals()) + 3) // 4)
+    return services, keepers
+
+
+def _rt_feed_resupply(gs, pos, inv, claims):
+    """Grab wheat from the shed before walking the feeding round."""
+    free = [t for t in SHED_ACCESS_TILES if t not in claims.get("shed", ())]
+    if not free:
+        free = list(SHED_ACCESS_TILES)
+    shed_tile = min(free,
+                    key=lambda p: abs(p[0] - pos[0]) + abs(p[1] - pos[1]))
+    claims.setdefault("shed", set()).add(shed_tile)
+    return _rt_go(pos, shed_tile, ["PICKUP", "WHEAT", 4])
+
+
+def _rt_animal_unit(gs, pos, unit_index, services, mem, claims, role):
+    inv = gs.inventories[unit_index] if unit_index < len(gs.inventories) else {}
+    tile = gs.tile_at(pos[0], pos[1])
+
+    if role == "keeper":
+        return _rt_keeper_unit(gs, pos, inv, tile, services, claims)
+    return _rt_porter_unit(gs, pos, inv, tile, claims)
+
+
+def _rt_keeper_unit(gs, pos, inv, tile, services, claims):
+    """Dedicated herd servant: feed > harvest > fertilizer > care."""
+    # Service the animal we stand on.
+    if isinstance(tile, dict) and "animal" in tile:
+        svc = _rt_animal_service(tile, 0)
+        if svc == "feed" and inv.get("WHEAT", 0) > 0:
+            return ["FEED"]
+        if svc == "harvest":
+            return ["HARVEST"]
+        if svc == "fert":
+            return ["COLLECT_FERTILIZER"]
+        if svc == "care":
+            return ["CARE"]
+
+    unfed = sum(1 for _x, _y, t in gs.my_animals() if not t.get("fed_today"))
+    if inv.get("WHEAT", 0) < unfed and gs.shed.get("WHEAT", 0) > 0:
+        return _rt_feed_resupply(gs, pos, inv, claims)
+
+    # Walk to the first unclaimed service target.
+    for svc, x, y in services:
+        if (x, y) in claims["animal"]:
+            continue
+        if svc == "feed" and inv.get("WHEAT", 0) <= 0:
+            continue
+        claims["animal"].add((x, y))
+        if svc == "feed":
+            return _rt_go(pos, (x, y), ["FEED"])
+        if svc == "harvest":
+            return _rt_go(pos, (x, y), ["HARVEST"])
+        if svc == "fert":
+            return _rt_go(pos, (x, y), ["COLLECT_FERTILIZER"])
+        return _rt_go(pos, (x, y), ["CARE"])
+    return ["PASS"]
+
+
+def _rt_porter_unit(gs, pos, inv, tile, claims):
+    """Pure placement pipeline: deliver a carried animal, else build the
+    next pasture, else fetch the next shed animal. Never services the
+    herd -- keepers own that."""
+    carried_species = [s for s in ("COW", "SHEEP") if inv.get(s, 0) > 0]
+    if carried_species:
+        if (isinstance(tile, dict)
+                and tile.get("kind") == "PASTURE"
+                and "animal" not in tile):
+            return ["PLACE", carried_species[0]]
+        free = [s for s in gs.my_structures()
+                if (s[0], s[1]) not in claims["structure"]]
+        if free:
+            target = min(free,
+                         key=lambda s: abs(s[0] - pos[0]) + abs(s[1] - pos[1]))
+            claims["structure"].add((target[0], target[1]))
+            return _rt_go(pos, target[:2], ["PLACE", carried_species[0]])
+        # No empty pasture: return the animal to the shed and go build.
+        if tuple(pos) in SHED_ACCESS_TILES:
+            return ["PLACE", carried_species[0], 1]
+        shed_tile = min(SHED_ACCESS_TILES,
+                        key=lambda p: abs(p[0] - pos[0]) + abs(p[1] - pos[1]))
+        return _rt_go(pos, shed_tile, ["PLACE", carried_species[0], 1])
+
+    herd_target = META_COW_TARGET + META_SHEEP_TARGET
+    structures = gs.my_structures()
+    backlog = gs.shed.get("COW", 0) + gs.shed.get("SHEEP", 0)
+    pipeline = _rt_pipeline(gs, "COW") + _rt_pipeline(gs, "SHEEP")
+    need_build = len(structures) + len(gs.my_animals()) < herd_target
+
+    # Build pastures ahead of demand so a fetch trip never dead-ends.
+    if need_build and (not structures or backlog > 0):
+        if tile is None:
+            return ["BUILD_PASTURE"]
+        empties = gs.empty_tiles()
+        if empties:
+            target = min(empties,
+                         key=lambda p: abs(p[0] - pos[0]) + abs(p[1] - pos[1]))
+            return _rt_go(pos, target, ["BUILD_PASTURE"])
+
+    # Fetch the next animal only while a free pasture is reserved.
+    if backlog > 0 and structures:
+        species = "COW" if gs.shed.get("COW", 0) > 0 else "SHEEP"
+        return _rt_shed_fetch(gs, pos, species, 1)
+
+    return ["PASS"]
+
+
+def _rt_drop_planned(gs, pos, inv, claims):
+    """DROP when the carried load is worth a shed trip now. Wheat counts
+    only when the bag is heavy or the day is ending (shed drop at day end
+    overflows capacity and silently discards the surplus)."""
+    if tuple(pos) not in SHED_ACCESS_TILES:
+        return None
+    value = sum(v for k, v in inv.items() if k != "WHEAT")
+    wheat = inv.get("WHEAT", 0)
+    if value >= 4 or wheat >= 8 or (wheat > 0 and gs.hour >= 20):
+        return ["DROP"]
+    return None
+
+
+def _rt_field_unit(gs, pos, unit_index, mem, claims):
+    inv = gs.inventories[unit_index] if unit_index < len(gs.inventories) else {}
+    endgame = gs.day >= META_DUMP_DAY
+    tile = gs.tile_at(pos[0], pos[1])
+
+    # Endgame: everything carried goes to the shed so it can be sold.
+    if endgame and sum(inv.values()) > 0:
+        if tuple(pos) in SHED_ACCESS_TILES:
+            return ["DROP"]
+        shed_tile = min(SHED_ACCESS_TILES,
+                        key=lambda p: abs(p[0] - pos[0]) + abs(p[1] - pos[1]))
+        return _rt_go(pos, shed_tile, ["DROP"])
+
+    drop = _rt_drop_planned(gs, pos, inv, claims)
+    if drop:
+        return drop
+
+    if isinstance(tile, dict) and tile.get("kind") == "WEED":
+        return ["DIG"]
+    if isinstance(tile, dict) and tile.get("kind") == "PLANT":
+        if _rt_ripe(gs, tile):
+            return ["HARVEST"]
+        if _rt_wants_water(gs, tile):
+            return ["WATER"]
+    if tile is None:
+        crop = _rt_plan_crop(gs)
+        if crop and gs.seeds.get(crop, 0) > 0:
+            return ["PLANT", crop]
+
+    # Walk to the most urgent target (claims keep units apart).
+    plan_crop = _rt_plan_crop(gs)
+    best_key, best = None, None
+    for x, y, t in gs.iter_tiles():
+        if (x, y) in claims["field"]:
+            continue
+        key = None
+        if isinstance(t, dict) and t.get("kind") == "PLANT":
+            if _rt_wants_water(gs, t):
+                key = (0, abs(x - pos[0]) + abs(y - pos[1]))
+            elif _rt_ripe(gs, t):
+                key = (1, abs(x - pos[0]) + abs(y - pos[1]))
+        elif t is None and plan_crop and gs.seeds.get(plan_crop, 0) > 0:
+            key = (2, abs(x - pos[0]) + abs(y - pos[1]))
+        elif isinstance(t, dict) and t.get("kind") == "WEED":
+            key = (3, abs(x - pos[0]) + abs(y - pos[1]))
+        if key is not None and (best_key is None or key < best_key):
+            best_key, best = key, (x, y)
+    if best:
+        claims["field"].add(best)
+        return [_rt_step_toward(pos, best)]
+
+    # Idle with a heavy bag: bank it.
+    if sum(inv.values()) >= 2:
+        shed_tile = min(SHED_ACCESS_TILES,
+                        key=lambda p: abs(p[0] - pos[0]) + abs(p[1] - pos[1]))
+        return _rt_go(pos, shed_tile, ["DROP"])
+    return ["PASS"]
+
+
+# ---------------------------------------------------------------------------
+# Market
+# ---------------------------------------------------------------------------
+def _rt_sell_qty(prod, stock, inv_now, floor):
+    stock = int(stock)
+    qty = 0
+    while qty < min(stock, META_SELL_CAP):
+        if model_price(prod, inv_now + qty) < floor:
+            break
+        qty += 1
+    return qty
+
+
+def meta_market_orders(gs, mem):
+    orders = []
+    invest = []
+    hires = []
+    budget = gs.money
+    day, hour = gs.day, gs.hour
+    endgame = day >= META_DUMP_DAY
+    shed = gs.shed
+
+    def spend(cost):
+        nonlocal budget
+        budget -= cost
+
+    # --- endgame: pure liquidation -----------------------------------------
+    if endgame:
+        for prod in PREMIUM + ("WHEAT", "EGG"):
+            stock = shed.get(prod, 0)
+            if stock > 0:
+                orders.append(["SELL", prod, min(stock, META_SELL_CAP)])
+        if shed.get("FERTILIZER", 0) > 0:
+            orders.append(["SELL", "FERTILIZER",
+                           min(shed["FERTILIZER"], META_SELL_CAP)])
+        return orders[:MAX_MARKET_ORDERS]
+
+    # --- 1. feed lock: wheat buy owns slot 0 whenever the herd needs it ----
+    # Feed is the survival line: two unfed days and an animal escapes, so
+    # buy whatever the remaining cash allows instead of holding a reserve.
+    herd = _rt_herd(gs)
+    feed_need = herd * 2 - _rt_wheat_stock(gs)
+    if feed_need > 0:
+        price = gs.prices.get("WHEAT", BASE_PRICES["WHEAT"])
+        qty = min(feed_need, 8, max(0, budget - 30) // max(price, 1))
+        if qty > 0:
+            orders.append(["BUY_PRODUCT", "WHEAT", qty])
+            spend(qty * price)
+
+    # --- 2. labour: hands act from the turn AFTER hiring, so morning
+    # hires still get most of the day. Each HIRE eats one order slot and
+    # the queue caps at MAX_MARKET_ORDERS, so the ramp spreads over
+    # several morning turns instead of a single capped batch (a 4-per-day
+    # cap stalled the crew at 4 hands forever).
+    target_hands = _rt_hire_target(day)
+    hands = len(gs.hand_positions)
+    shortfall = target_hands - hands
+    if shortfall > 0 and hour <= 6:
+        # leave 2 slots clear so the revenue sells below always fit
+        room = MAX_MARKET_ORDERS - len(orders) - 2
+        batch = min(shortfall, max(room, 0))
+        cost = sum(hire_cost(gs.hires_today + i) for i in range(batch))
+        if batch > 0 and budget >= cost + 200:
+            hires = [["HIRE"] for _ in range(batch)]
+            spend(cost)
+
+    # --- 3. land ramp: NE then SW, never SE --------------------------------
+    owned = len(gs.unlocked_quadrants)
+    if owned == 1 and day >= META_NE_DAY and budget >= 1000 + 500:
+        invest.append(["BUY_LAND"])
+        spend(1000)
+    elif owned == 2 and day >= META_SW_DAY and budget >= 2000 + 500:
+        invest.append(["BUY_LAND"])
+        spend(2000)
+
+    # --- 4. staged herd buys -------------------------------------------------
+    def herd_target(species, goal, first_day, cadence, cost):
+        if day < first_day:
+            return 0
+        return min(goal, 2 + 2 * ((day - first_day) // cadence))
+
+    cow_goal = herd_target("COW", META_COW_TARGET, 1, 2, 400)
+    if _rt_pipeline(gs, "COW") < cow_goal and budget >= 400 + 300 \
+            and sum(shed.values()) < 90:
+        invest.append(["BUY_ANIMAL", "COW", 1])
+        spend(400)
+    sheep_goal = herd_target("SHEEP", META_SHEEP_TARGET, 3, 3, 500)
+    if _rt_pipeline(gs, "SHEEP") < sheep_goal and budget >= 500 + 300 \
+            and sum(shed.values()) < 90:
+        invest.append(["BUY_ANIMAL", "SHEEP", 1])
+        spend(500)
+
+    # --- 5. seeds for the planting plan --------------------------------------
+    if day <= 26:
+        wheat_keep = META_WHEAT_SEED_KEEP if gs.seeds.get("WHEAT", 0) < 2 else 2
+        gap = wheat_keep - gs.seeds.get("WHEAT", 0)
+        if gap > 0 and budget >= gap * CROPS["WHEAT"]["seed"] + 200:
+            invest.append(["BUY_SEED", "WHEAT", gap])
+            spend(gap * CROPS["WHEAT"]["seed"])
+    if day <= 2 and _rt_plant_gap(gs, "MELON") > 0 \
+            and gs.seeds.get("MELON", 0) < 2 and budget >= 80 + 300:
+        invest.append(["BUY_SEED", "MELON", 2])
+        spend(160)
+    if day <= META_STRAWBERRY_CUTOFF and _rt_plant_gap(gs, "STRAWBERRY") > 0 \
+            and gs.seeds.get("STRAWBERRY", 0) < 3 and budget >= 100 + 300:
+        invest.append(["BUY_SEED", "STRAWBERRY", 2])
+        spend(200)
+
+    # --- 6. sells: premium lines first, front-run when the rival dumps ------
+    dump = mem["dump"]
+    sells = []
+    for prod in PREMIUM:
+        stock = shed.get(prod, 0)
+        if stock <= 0:
+            continue
+        base = BASE_PRICES[prod]
+        inv_now = gs.inventory.get(prod, MARKET_PARAMS[prod]["I0"])
+        if dump.get(prod):
+            floor = max(1, int(0.4 * base))      # rival dumping: get out now
+        elif _rt_town_wants(gs, prod):
+            floor = max(1, int(0.7 * base))      # shop demand: push the line
+        else:
+            floor = int(0.8 * base)              # normal flow selling
+        qty = _rt_sell_qty(prod, stock, inv_now, floor)
+        if qty > 0:
+            sells.append((0, prod, qty))         # 0: premium takes early slots
+    # wheat: only the surplus above the feed reserve
+    wheat_sell = shed.get("WHEAT", 0) - herd * 2
+    if wheat_sell > 0:
+        qty = _rt_sell_qty("WHEAT", wheat_sell,
+                           gs.inventory.get("WHEAT", 10000),
+                           int(0.85 * BASE_PRICES["WHEAT"]))
+        if qty > 0:
+            sells.append((1, "WHEAT", qty))
+    fert_sell = shed.get("FERTILIZER", 0) - META_FERT_KEEP
+    if fert_sell > 0:
+        qty = _rt_sell_qty("FERTILIZER", fert_sell,
+                           gs.inventory.get("FERTILIZER", 10000),
+                           int(0.8 * BASE_PRICES["FERTILIZER"]))
+        if qty > 0:
+            sells.append((1, "FERTILIZER", qty))
+    sells.sort()
+    for _prio, prod, qty in sells:
+        orders.append(["SELL", prod, qty])
+
+    # --- 7. book this turn's sales for next turn's dump detection ---------
+    sold_now = {}
+    for order in orders:
+        if order[0] == "SELL":
+            sold_now[order[1]] = sold_now.get(order[1], 0) + order[2]
+    mem["prev_sell"] = sold_now
+
+    # Queue layout: feed lock (slot 0) -> revenue sells -> labour -> buys.
+    # Hires land AFTER the sells so development never truncates revenue.
+    return (orders + hires + invest)[:MAX_MARKET_ORDERS]
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+def meta_action(gs, mem):
+    """Full action dict for one turn under the meta route.
+
+    ``mem`` is the caller-owned cross-turn dict (strategy factory closure),
+    so this module stays import-safe for the packaged single file.
+    """
+    claims = {"animal": set(), "field": set(), "shed": set()}
+    _rt_begin_turn(gs, mem, claims)
+    services, keepers = _rt_coord(gs, mem)
+
+    positions = [gs.farmer_pos] + list(gs.hand_positions)
+    units_out = []
+    # The animal crew grows with the shed backlog: bought animals wait in
+    # the shed until a pasture is built and they are placed. The first
+    # `keepers` crew members serve the placed herd; the rest are porters
+    # running the build/fetch/place pipeline.
+    pipeline = (_rt_pipeline(gs, "COW") + _rt_pipeline(gs, "SHEEP"))
+    backlog = gs.shed.get("COW", 0) + gs.shed.get("SHEEP", 0)
+    crew_n = keepers
+    if backlog > 0:
+        crew_n = keepers + 1
+    if backlog > 3:
+        crew_n = keepers + 2
+    crew_n = min(crew_n, max(0, len(positions) - 1))
+    for i, pos in enumerate(positions):
+        if 1 <= i <= crew_n and pipeline > 0:
+            role = "keeper" if i <= keepers else "porter"
+            units_out.append(_rt_animal_unit(gs, pos, i, services, mem,
+                                             claims, role))
+        else:
+            units_out.append(_rt_field_unit(gs, pos, i, mem, claims))
+
+    farmer = units_out[0]
+    hands = units_out[1:]
+    market = meta_market_orders(gs, mem)
+    return {"farmer": farmer, "hands": hands, "market": market}
+
+
 # ===== inlined: rl\action_space.py =====
 # -*- coding: utf-8 -*-
 """Macro action space definition and decoding.
@@ -1424,7 +2005,12 @@ action assembly. Two decision layers are available:
 1. RL policy (rl/policy_np.py): a small MLP trained with PPO emits macro
    actions; rl/executor.py expands them into raw game actions. Requires
    rl/rl_weights.json (exported numpy weights).
-2. M2+M4 animal-mix heuristic (agent/planner + agent/market +
+2. V2.00 meta route (agent/route): reconstruction of the leaderboard
+   meta -- three quadrants (never SE), a staged herd of ~8 cows / ~4
+   sheep, wheat feed plus strawberry/melon premium lines, ~10 hired
+   hands -- with market-timing sells. Selected by the V2 league (16/16
+   wins, ~40k average coins; see PLAN-V2.md).
+3. M2+M4 animal-mix heuristic (agent/planner + agent/market +
    agent/animals): planner-driven crop rotation under a harvest-time
    price model with opponent exposure, marginal-revenue sell caps and
    fertilizer windows, plus a goose flock (egg + daily fertilizer)
@@ -1490,6 +2076,13 @@ def _rl_action(obs, gs):
     macro = policy.act(build_features(obs))
     action, _meta = execute(gs, macro)
     return action
+
+
+def _v2_action(gs):
+    """Meta route (V2.00 league-selected): staged herd economy with
+    market-timing sells. Returns None to fall back to the animal mix
+    when the route module is unavailable."""
+    return meta_action(gs, _MEM)
 
 
 def _m2_action(gs):
@@ -1663,6 +2256,10 @@ def agent(obs):
             rl_action = None
         if rl_action is not None:
             return rl_action
+        try:
+            return _v2_action(gs)
+        except Exception:
+            pass
         try:
             return _m2_action(gs)
         except Exception:

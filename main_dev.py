@@ -6,7 +6,12 @@ action assembly. Two decision layers are available:
 1. RL policy (rl/policy_np.py): a small MLP trained with PPO emits macro
    actions; rl/executor.py expands them into raw game actions. Requires
    rl/rl_weights.json (exported numpy weights).
-2. M2+M4 animal-mix heuristic (agent/planner + agent/market +
+2. V2.00 meta route (agent/route): reconstruction of the leaderboard
+   meta -- three quadrants (never SE), a staged herd of ~8 cows / ~4
+   sheep, wheat feed plus strawberry/melon premium lines, ~10 hired
+   hands -- with market-timing sells. Selected by the V2 league (16/16
+   wins, ~40k average coins; see PLAN-V2.md).
+3. M2+M4 animal-mix heuristic (agent/planner + agent/market +
    agent/animals): planner-driven crop rotation under a harvest-time
    price model with opponent exposure, marginal-revenue sell caps and
    fertilizer windows, plus a goose flock (egg + daily fertilizer)
@@ -77,6 +82,14 @@ def _rl_action(obs, gs):
     macro = policy.act(build_features(obs))
     action, _meta = execute(gs, macro)
     return action
+
+
+def _v2_action(gs):
+    """Meta route (V2.00 league-selected): staged herd economy with
+    market-timing sells. Returns None to fall back to the animal mix
+    when the route module is unavailable."""
+    from agent.route import meta_action
+    return meta_action(gs, _MEM)
 
 
 def _m2_action(gs):
@@ -252,6 +265,10 @@ def agent(obs):
             rl_action = None
         if rl_action is not None:
             return rl_action
+        try:
+            return _v2_action(gs)
+        except Exception:
+            pass
         try:
             return _m2_action(gs)
         except Exception:

@@ -12,7 +12,7 @@ Design rule: strategies must be stateless across games (no module-level
 memory), never raise, and only communicate through GameState.
 """
 
-from agent import animals, market, planner, tasks
+from agent import animals, market, planner, route, tasks
 from agent.config import BASE_PRICES, CROPS, DEFAULT_SELL_CAP, SHED_ACCESS_TILES
 from agent.state import parse
 
@@ -325,6 +325,26 @@ def make_animal_mix_agent():
     return agent
 
 
+# ---------------------------------------------------------------------------
+# V2 variant: meta route (three-quadrant staged herd + front-run sells)
+# ---------------------------------------------------------------------------
+def make_meta_route_agent():
+    """Factory: meta route agent. The closure dict ``mem`` carries the
+    cross-turn front-run bookkeeping; it is cleared at every episode start
+    (day 0 / hour 0) inside route.meta_action."""
+    mem = {}
+
+    def agent(obs):
+        try:
+            gs = parse(obs)
+            return route.meta_action(gs, mem)
+        except Exception:
+            return {"farmer": ["PASS"], "hands": [], "market": []}
+
+    agent.__name__ = "meta_route"
+    return agent
+
+
 # Strategy registry: name -> agent(obs) callable. experiments.py may also
 # race these against kaggle_environments built-ins ("random", "starter").
 STRATEGIES = {
@@ -336,4 +356,5 @@ STRATEGIES = {
     "value_crop_mix": make_value_mix_agent(),
     "expansion": make_expansion_agent(),
     "animal_mix": make_animal_mix_agent(),
+    "meta_route": make_meta_route_agent(),
 }
