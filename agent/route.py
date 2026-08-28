@@ -43,6 +43,8 @@ META_NE_DAY = 2          # buy NE quadrant (1000) from this day
 META_SW_DAY = 6          # buy SW quadrant (2000) from this day
 META_STRAWBERRY_CUTOFF = 12   # last day to start strawberry plots
 META_DUMP_DAY = 28       # stop buying, liquidate everything
+META_LAST_DAY = 29       # final playable day (720 steps = 30 days)
+META_BANK_HOUR = 12      # day-29 hour after which every bag must reach the shed
 META_SELL_CAP = 12       # hard cap per sell order (curve turns on itself)
 META_WHEAT_SEED_KEEP = 4
 META_FERT_KEEP = 2       # shed fertilizer bags kept for emergencies
@@ -124,11 +126,11 @@ def _rt_animal_service(tile, backlog):
     return None
 
 
-def _rt_wants_water(gs, tile):
-    """Any unwatered plant needs water: two consecutive dry days kill it.
-    (Yield bonuses for one-time crops only accrue inside the age window
-    [(max_yield_day+1)//2, max_yield_day], but survival needs it daily.)"""
-    return not tile.get("watered_today")
+def _rt_dies_unwatered(tile):
+    """True when missing today's water kills the plant at day rollover.
+    The engine raises consecutive_unwatered every dry day and weeds the
+    plant at 2 -- the planting day already counts as one dry day."""
+    return tile.get("consecutive_unwatered", 1) >= 1
 
 
 def _rt_ripe(gs, tile):
@@ -137,6 +139,27 @@ def _rt_ripe(gs, tile):
     if info["ongoing"]:
         return tile.get("yield_units", 0) >= 2
     return age >= info["max_yield_day"] and tile.get("yield_units", 0) > 0
+
+
+def _rt_crop_deadline_ok(gs, tile):
+    """Can this plant still produce value before the season ends? Judge
+    by the plant's own ripening day, not the current day -- a wheat
+    planted day 23 ripens day 27 and is still worth watering/harvesting
+    even when only two days remain. One-time crops die on their own
+    clock (engine decays yield every second step once max_yield_day
+    passes); ongoing crops only pay for a water if the next production
+    day still falls inside the season."""
+    info = CROPS[tile["crop"]]
+    planted = tile.get("planted_day", gs.day)
+    season_left = META_LAST_DAY - gs.day
+    if info["ongoing"]:
+        if tile.get("yield_units", 0) > 0:
+            return True
+        days_since = gs.day - planted - info["first_yield_day"]
+        if days_since < 0:
+            return -days_since <= season_left
+        return info["interval"] - (days_since % info["interval"]) <= season_left
+    return planted + info["max_yield_day"] <= META_LAST_DAY
 
 
 def _rt_town_wants(gs, item):
@@ -156,11 +179,15 @@ def _rt_plant_gap(gs, crop):
 
 
 def _rt_plan_crop(gs):
-    """Next crop for an empty tile, following the meta planting order."""
+    """Next crop for an empty tile, following the meta planting order.
+    Never plant anything that cannot ripen before the season ends --
+    late wheat planted past day 25 is pure waste (engine removes it
+    unharvested once max_yield_day passes)."""
     day = gs.day
     if day <= 2 and _rt_plant_gap(gs, "MELON") > 0:
         return "MELON"
-    if _rt_plant_gap(gs, "WHEAT") > 0 and day <= 26:
+    if (_rt_plant_gap(gs, "WHEAT") > 0
+            and CROPS["WHEAT"]["max_yield_day"] <= META_LAST_DAY - day):
         return "WHEAT"
     if day <= META_STRAWBERRY_CUTOFF and _rt_plant_gap(gs, "STRAWBERRY") > 0:
         return "STRAWBERRY"
@@ -266,7 +293,8 @@ def _rt_keeper_unit(gs, pos, inv, tile, services, claims):
         if svc == "fert":
             return _rt_go(pos, (x, y), ["COLLECT_FERTILIZER"])
         return _rt_go(pos, (x, y), ["CARE"])
-    return ["PASS"]
+    help_out = _rt_field_help(gs, pos, claims)
+    return help_out if help_out else ["PASS"]
 
 
 def _rt_porter_unit(gs, pos, inv, tile, claims):
@@ -314,7 +342,33 @@ def _rt_porter_unit(gs, pos, inv, tile, claims):
         species = "COW" if gs.shed.get("COW", 0) > 0 else "SHEEP"
         return _rt_shed_fetch(gs, pos, species, 1)
 
-    return ["PASS"]
+    help_out = _rt_field_help(gs, pos, claims)
+    return help_out if help_out else ["PASS"]
+
+
+def _rt_field_help(gs, pos, claims):
+    """Idle herd crew: help harvest ripe crops instead of passing. The
+    V2.00 diagnostic showed ripe waves outrunning the dedicated field
+    crew; keepers/porters finishing their chores early join the pick.
+    Carried goods ride along and auto-drop at day end. Returns None when
+    there is nothing to help with."""
+    tile = gs.tile_at(pos[0], pos[1])
+    if isinstance(tile, dict) and tile.get("kind") == "PLANT" \
+            and _rt_ripe(gs, tile):
+        return ["HARVEST"]
+    best_key, best = None, None
+    for x, y, t in gs.iter_tiles():
+        if (x, y) in claims["field"]:
+            continue
+        if isinstance(t, dict) and t.get("kind") == "PLANT" \
+                and _rt_ripe(gs, t) and _rt_crop_deadline_ok(gs, t):
+            key = abs(x - pos[0]) + abs(y - pos[1])
+            if best_key is None or key < best_key:
+                best_key, best = key, (x, y)
+    if best:
+        claims["field"].add(best)
+        return [_rt_step_toward(pos, best)]
+    return None
 
 
 def _rt_drop_planned(gs, pos, inv, claims):
@@ -332,11 +386,23 @@ def _rt_drop_planned(gs, pos, inv, claims):
 
 def _rt_field_unit(gs, pos, unit_index, mem, claims):
     inv = gs.inventories[unit_index] if unit_index < len(gs.inventories) else {}
-    endgame = gs.day >= META_DUMP_DAY
+    deadline_bank = (gs.day > META_LAST_DAY
+                     or (gs.day == META_LAST_DAY and gs.hour >= META_BANK_HOUR))
     tile = gs.tile_at(pos[0], pos[1])
 
-    # Endgame: everything carried goes to the shed so it can be sold.
-    if endgame and sum(inv.values()) > 0:
+    # If we stand on a ripe plant, harvest first -- even while banking.
+    # Carried goods survive the harvest; the shed trip happens next turn.
+    if isinstance(tile, dict) and tile.get("kind") == "PLANT" \
+            and _rt_ripe(gs, tile):
+        return ["HARVEST"]
+
+    # Deadline banking: carried goods only count once they reach the shed
+    # (SELL commits from the shed). Mid-game we deliberately do NOT bank:
+    # carried goods auto-drop into the shed at day end, so units keep
+    # harvesting all day instead of shuttling. Only on the final day
+    # must every load reach the shed before the season ends.
+    carried = sum(inv.values())
+    if carried > 0 and deadline_bank:
         if tuple(pos) in SHED_ACCESS_TILES:
             return ["DROP"]
         shed_tile = min(SHED_ACCESS_TILES,
@@ -347,42 +413,59 @@ def _rt_field_unit(gs, pos, unit_index, mem, claims):
     if drop:
         return drop
 
+    # Target scan FIRST: a dying/ripe plant elsewhere must outrank the
+    # plantable tile underfoot (V2.00 seed-7 diagnostic: units stood on
+    # empty tiles PLANTing while the ripe wave rotted a few tiles away).
+    # Tiers: 0 ripe-with-season-value or water needed TODAY (the plant
+    # dies at rollover when consecutive_unwatered is already 1) -- both
+    # are same-day deadlines, tie-broken by distance; 1 water that can
+    # wait a day; 2 over-season ripe leftovers; 3 planting; 4 weeds.
+    plan_crop = _rt_plan_crop(gs)
+    best_key, best, best_action = None, None, None
+    for x, y, t in gs.iter_tiles():
+        if (x, y) in claims["field"]:
+            continue
+        key, act = None, None
+        if isinstance(t, dict) and t.get("kind") == "PLANT":
+            if _rt_ripe(gs, t) and _rt_crop_deadline_ok(gs, t):
+                key, act = (0, abs(x - pos[0]) + abs(y - pos[1])), ["HARVEST"]
+            elif _rt_ripe(gs, t):
+                key, act = (2, abs(x - pos[0]) + abs(y - pos[1])), ["HARVEST"]
+            elif not t.get("watered_today") \
+                    and _rt_crop_deadline_ok(gs, t):
+                tier = 0 if _rt_dies_unwatered(t) else 1
+                key, act = (tier, abs(x - pos[0]) + abs(y - pos[1])), ["WATER"]
+        elif t is None and plan_crop and gs.seeds.get(plan_crop, 0) > 0:
+            key, act = (3, abs(x - pos[0]) + abs(y - pos[1])), \
+                ["PLANT", plan_crop]
+        elif isinstance(t, dict) and t.get("kind") == "WEED":
+            key, act = (4, abs(x - pos[0]) + abs(y - pos[1])), ["DIG"]
+        if key is not None and (best_key is None or key < best_key):
+            best_key, best, best_action = key, (x, y), act
+
+    # Same-day deadlines are served wherever they are -- even if the tile
+    # underfoot is plantable.
+    if best_key is not None and best_key[0] <= 1:
+        claims["field"].add(best)
+        return _rt_go(pos, best, best_action)
+
+    # No urgent target: use the tile underfoot.
     if isinstance(tile, dict) and tile.get("kind") == "WEED":
         return ["DIG"]
     if isinstance(tile, dict) and tile.get("kind") == "PLANT":
-        if _rt_ripe(gs, tile):
-            return ["HARVEST"]
-        if _rt_wants_water(gs, tile):
+        if not tile.get("watered_today") and _rt_crop_deadline_ok(gs, tile):
             return ["WATER"]
     if tile is None:
         crop = _rt_plan_crop(gs)
         if crop and gs.seeds.get(crop, 0) > 0:
             return ["PLANT", crop]
 
-    # Walk to the most urgent target (claims keep units apart).
-    plan_crop = _rt_plan_crop(gs)
-    best_key, best = None, None
-    for x, y, t in gs.iter_tiles():
-        if (x, y) in claims["field"]:
-            continue
-        key = None
-        if isinstance(t, dict) and t.get("kind") == "PLANT":
-            if _rt_wants_water(gs, t):
-                key = (0, abs(x - pos[0]) + abs(y - pos[1]))
-            elif _rt_ripe(gs, t):
-                key = (1, abs(x - pos[0]) + abs(y - pos[1]))
-        elif t is None and plan_crop and gs.seeds.get(plan_crop, 0) > 0:
-            key = (2, abs(x - pos[0]) + abs(y - pos[1]))
-        elif isinstance(t, dict) and t.get("kind") == "WEED":
-            key = (3, abs(x - pos[0]) + abs(y - pos[1]))
-        if key is not None and (best_key is None or key < best_key):
-            best_key, best = key, (x, y)
     if best:
         claims["field"].add(best)
         return [_rt_step_toward(pos, best)]
 
     # Idle with a heavy bag: bank it.
-    if sum(inv.values()) >= 2:
+    if carried >= 2:
         shed_tile = min(SHED_ACCESS_TILES,
                         key=lambda p: abs(p[0] - pos[0]) + abs(p[1] - pos[1]))
         return _rt_go(pos, shed_tile, ["DROP"])
@@ -405,7 +488,6 @@ def _rt_sell_qty(prod, stock, inv_now, floor):
 def meta_market_orders(gs, mem):
     orders = []
     invest = []
-    hires = []
     budget = gs.money
     day, hour = gs.day, gs.hour
     endgame = day >= META_DUMP_DAY
@@ -439,20 +521,21 @@ def meta_market_orders(gs, mem):
             spend(qty * price)
 
     # --- 2. labour: hands act from the turn AFTER hiring, so morning
-    # hires still get most of the day. Each HIRE eats one order slot and
-    # the queue caps at MAX_MARKET_ORDERS, so the ramp spreads over
-    # several morning turns instead of a single capped batch (a 4-per-day
-    # cap stalled the crew at 4 hands forever).
+    # hires still get most of the day. Hires take the slots right after
+    # the feed lock -- the V2.00 queue parked them LAST (orders+hires+
+    # invest) and the 10-slot cap truncated them on crowded turns, so the
+    # crew stalled at 3-4 hands, harvest waves rotted, and fields sat
+    # under-watered (seed-7 diagnostic, day 16: 0 hands on payroll).
     target_hands = _rt_hire_target(day)
     hands = len(gs.hand_positions)
     shortfall = target_hands - hands
     if shortfall > 0 and hour <= 6:
-        # leave 2 slots clear so the revenue sells below always fit
-        room = MAX_MARKET_ORDERS - len(orders) - 2
-        batch = min(shortfall, max(room, 0))
+        # 4-per-turn keeps ~half the queue free for the revenue sells
+        # below; the hour<=6 window re-fills the crew over 2-3 mornings.
+        batch = min(shortfall, 4, MAX_MARKET_ORDERS - len(orders))
         cost = sum(hire_cost(gs.hires_today + i) for i in range(batch))
         if batch > 0 and budget >= cost + 200:
-            hires = [["HIRE"] for _ in range(batch)]
+            orders += [["HIRE"] for _ in range(batch)]
             spend(cost)
 
     # --- 3. land ramp: NE then SW, never SE --------------------------------
@@ -541,9 +624,9 @@ def meta_market_orders(gs, mem):
             sold_now[order[1]] = sold_now.get(order[1], 0) + order[2]
     mem["prev_sell"] = sold_now
 
-    # Queue layout: feed lock (slot 0) -> revenue sells -> labour -> buys.
-    # Hires land AFTER the sells so development never truncates revenue.
-    return (orders + hires + invest)[:MAX_MARKET_ORDERS]
+    # Queue layout: feed lock -> labour -> revenue sells -> development.
+    # Invest caps at 2 orders per turn so it never crowds out the ramp.
+    return (orders + invest[:2])[:MAX_MARKET_ORDERS]
 
 
 # ---------------------------------------------------------------------------
