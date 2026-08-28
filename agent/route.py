@@ -275,8 +275,22 @@ def _rt_keeper_unit(gs, pos, inv, tile, services, claims):
         if svc == "care":
             return ["CARE"]
 
+    # Final day: no market runs after the day rollover, so anything still
+    # carried auto-drops into the shed too late to sell. Bank every load
+    # before finishing the chores (day-29 feeding buys nothing either --
+    # the production it unlocks lands on the unharvestable final refresh).
+    last_day = gs.day >= META_LAST_DAY
+    if last_day and sum(inv.values()) > 0:
+        if tuple(pos) in SHED_ACCESS_TILES:
+            return ["DROP"]
+        shed_tile = min(SHED_ACCESS_TILES,
+                        key=lambda p: abs(p[0] - pos[0])
+                        + abs(p[1] - pos[1]))
+        return _rt_go(pos, shed_tile, ["DROP"])
+
     unfed = sum(1 for _x, _y, t in gs.my_animals() if not t.get("fed_today"))
-    if inv.get("WHEAT", 0) < unfed and gs.shed.get("WHEAT", 0) > 0:
+    if not last_day and inv.get("WHEAT", 0) < unfed \
+            and gs.shed.get("WHEAT", 0) > 0:
         return _rt_feed_resupply(gs, pos, inv, claims)
 
     # Walk to the first unclaimed service target.
@@ -485,6 +499,24 @@ def _rt_sell_qty(prod, stock, inv_now, floor):
     return qty
 
 
+def _rt_stall_mult(stalled_turns):
+    """Relax the hold floor while a product sits unsold. Shed goods score
+    zero after day 29 and the final days are a synchronized dump, so a
+    bag sold at 40% of base today beats one force-sold near $1 on day
+    28. The first day of stalling keeps the full floor (transient rival
+    dumps do recover once the town eats into inventory), then relief
+    grows linearly and bottoms at 30%."""
+    return max(0.3, 1.0 - stalled_turns / 48.0)
+
+
+def _rt_track_stall(stall, prod, stock, had_order):
+    """Book one turn of stall accounting for the hold-floor relief."""
+    if stock <= 0 or had_order:
+        stall[prod] = 0
+    else:
+        stall[prod] = stall.get(prod, 0) + 1
+
+
 def meta_market_orders(gs, mem):
     orders = []
     invest = []
@@ -497,15 +529,27 @@ def meta_market_orders(gs, mem):
         nonlocal budget
         budget -= cost
 
-    # --- endgame: pure liquidation -----------------------------------------
+    # --- endgame: liquidation with the full harvest crew --------------------
+    # Hands are wiped at every day rollover, so the crew must be re-hired
+    # here too -- the V2.01 queue skipped hires on days 28-29 and the
+    # last ripe waves plus the shed banking ran on the farmer alone.
     if endgame:
-        for prod in PREMIUM + ("WHEAT", "EGG"):
-            stock = shed.get(prod, 0)
-            if stock > 0:
-                orders.append(["SELL", prod, min(stock, META_SELL_CAP)])
-        if shed.get("FERTILIZER", 0) > 0:
-            orders.append(["SELL", "FERTILIZER",
-                           min(shed["FERTILIZER"], META_SELL_CAP)])
+        # Late on the final day every slot goes to selling: a SELL only
+        # moves goods that were in the shed when the order was decided
+        # (last turn's observation), so one standing order per product
+        # catches the loads dropped on the very last turns.
+        hire_ok = not (day == META_LAST_DAY and hour >= 18)
+        if hire_ok:
+            shortfall = _rt_hire_target(day) - len(gs.hand_positions)
+            if shortfall > 0:
+                batch = min(shortfall, 3, MAX_MARKET_ORDERS - len(orders))
+                cost = sum(hire_cost(gs.hires_today + i)
+                           for i in range(batch))
+                if batch > 0 and budget >= cost:
+                    orders += [["HIRE"] for _ in range(batch)]
+                    spend(cost)
+        for prod in PREMIUM + ("WHEAT", "EGG", "FERTILIZER"):
+            orders.append(["SELL", prod, META_SELL_CAP])
         return orders[:MAX_MARKET_ORDERS]
 
     # --- 1. feed lock: wheat buy owns slot 0 whenever the herd needs it ----
@@ -581,38 +625,57 @@ def meta_market_orders(gs, mem):
         spend(200)
 
     # --- 6. sells: premium lines first, front-run when the rival dumps ------
+    # The V2.01 shed diagnostic showed the fixed hold floors freezing
+    # sales for days (milk 141 stalled turns on seed 23, fertilizer 550+)
+    # and every backlog landed in the day-28 synchronized dump. Hold floors
+    # now relax with stall time so goods keep flowing off the shelf.
     dump = mem["dump"]
+    stall = mem.setdefault("stall", {})
     sells = []
     for prod in PREMIUM:
         stock = shed.get(prod, 0)
         if stock <= 0:
+            _rt_track_stall(stall, prod, 0, True)
             continue
         base = BASE_PRICES[prod]
         inv_now = gs.inventory.get(prod, MARKET_PARAMS[prod]["I0"])
         if dump.get(prod):
-            floor = max(1, int(0.4 * base))      # rival dumping: get out now
+            factor = 0.4                     # rival dumping: get out now
         elif _rt_town_wants(gs, prod):
-            floor = max(1, int(0.7 * base))      # shop demand: push the line
+            factor = 0.7                     # shop demand: push the line
         else:
-            floor = int(0.8 * base)              # normal flow selling
+            factor = 0.8                     # normal flow selling
+        floor = max(1, int(factor * _rt_stall_mult(stall.get(prod, 0))
+                           * base))
         qty = _rt_sell_qty(prod, stock, inv_now, floor)
         if qty > 0:
             sells.append((0, prod, qty))         # 0: premium takes early slots
+        _rt_track_stall(stall, prod, stock, qty > 0)
     # wheat: only the surplus above the feed reserve
     wheat_sell = shed.get("WHEAT", 0) - herd * 2
     if wheat_sell > 0:
         qty = _rt_sell_qty("WHEAT", wheat_sell,
                            gs.inventory.get("WHEAT", 10000),
-                           int(0.85 * BASE_PRICES["WHEAT"]))
+                           max(1, int(0.85
+                                      * _rt_stall_mult(stall.get("WHEAT", 0))
+                                      * BASE_PRICES["WHEAT"])))
         if qty > 0:
             sells.append((1, "WHEAT", qty))
+        _rt_track_stall(stall, "WHEAT", wheat_sell, qty > 0)
     fert_sell = shed.get("FERTILIZER", 0) - META_FERT_KEEP
     if fert_sell > 0:
+        # Fertilizer has no town or rival demand: its price only ever
+        # falls, so holding for the 0.8 floor was speculation that left
+        # 30-45 bags on the shelf into the final dump. Sell steadily.
         qty = _rt_sell_qty("FERTILIZER", fert_sell,
                            gs.inventory.get("FERTILIZER", 10000),
-                           int(0.8 * BASE_PRICES["FERTILIZER"]))
+                           max(1, int(0.35
+                                      * _rt_stall_mult(
+                                          stall.get("FERTILIZER", 0))
+                                      * BASE_PRICES["FERTILIZER"])))
         if qty > 0:
             sells.append((1, "FERTILIZER", qty))
+        _rt_track_stall(stall, "FERTILIZER", fert_sell, qty > 0)
     sells.sort()
     for _prio, prod, qty in sells:
         orders.append(["SELL", prod, qty])
