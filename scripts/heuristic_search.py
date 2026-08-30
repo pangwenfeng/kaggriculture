@@ -76,6 +76,13 @@ PARAM_SPEC = [
     ("META_FLOOR_FERT", "float", 0.7883, 0.2, 0.95),
     ("META_STALL_RELIEF_TURNS", "float", 57.3527, 24.0, 96.0),
     ("META_STALL_MIN", "float", 0.382, 0.2, 0.5),
+    # V2.05 market timing layer (sell pacing + price momentum floors)
+    ("META_PACE_ON", "int", 1, 0, 1),
+    ("META_PACE_HORIZON", "int", 4, 1, 10),
+    ("META_MOMENTUM_ON", "int", 1, 0, 1),
+    ("META_MOMENTUM_WINDOW", "int", 12, 4, 48),
+    ("META_FLOOR_BOOST", "float", 0.45, 0.2, 0.95),
+    ("META_FLOOR_RAISE", "float", 0.80, 0.2, 0.95),
 ]
 
 # One evolution parameter may drive several module attributes.
