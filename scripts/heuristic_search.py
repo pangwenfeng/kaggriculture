@@ -83,6 +83,14 @@ PARAM_SPEC = [
     ("META_MOMENTUM_WINDOW", "int", 12, 4, 48),
     ("META_FLOOR_BOOST", "float", 0.45, 0.2, 0.95),
     ("META_FLOOR_RAISE", "float", 0.80, 0.2, 0.95),
+    # V2.06 online opponent model (rhythm front-run + stock surge)
+    ("META_OPPMODEL_ON", "int", 1, 0, 1),
+    ("META_PRED_WINDOW_HOUR", "int", 2, 0, 6),
+    ("META_PRED_MIN_N", "int", 1, 1, 5),
+    ("META_FLOOR_PRED", "float", 0.35, 0.2, 0.95),
+    ("META_SURGE_SPAN", "int", 8, 4, 24),
+    ("META_SURGE_MULT", "float", 2.0, 1.0, 5.0),
+    ("META_SURGE_MIN", "int", 12, 4, 40),
 ]
 
 # One evolution parameter may drive several module attributes.

@@ -100,6 +100,25 @@ META_MOMENTUM_WINDOW = 12     # turns of price history for the comparison
 META_FLOOR_BOOST = 0.45       # price rising: sell hard into the window
 META_FLOOR_RAISE = 0.80       # price falling: hold for the recovery
 
+# V2.06 online opponent model: the dump detector in _rt_begin_turn is
+# reactive (the inventory already jumped, the price already broke).
+# This layer fronts the dump instead, from obs signals only so the run
+# stays deterministic:
+# * Rhythm front-run: confirmed rival dumps are booked as (day, hour)
+#   events; when the current clock sits in the hour neighbourhood of a
+#   recent event the repeat is anticipated and the line sells at
+#   META_FLOOR_PRED one turn before the price breaks.
+# * Stock surge: the rival's net accumulation over the last
+#   META_SURGE_SPAN turns outruns their historical pace -- the dump is
+#   being banked, so sell at the dump floor while prices still hold.
+META_OPPMODEL_ON = 1          # 0 = V2.05 reactive detection only
+META_PRED_WINDOW_HOUR = 2     # hour neighbourhood for the rhythm hit
+META_PRED_MIN_N = 1           # booked events needed before predicting
+META_FLOOR_PRED = 0.35        # sell floor on a predicted dump
+META_SURGE_SPAN = 8           # turns watched for the accumulation pace
+META_SURGE_MULT = 2.0         # recent pace / historical pace trigger
+META_SURGE_MIN = 12           # absolute gain filter against noise
+
 # Hand ramp: day -> hands on payroll (fibonacci daily cost).
 # V2.04 DE evolved {1:4, 2:9, 3:9, 4:9, 5:10}: hire hard on day 2
 # (raw D2=9, cumulative-max flattens D3/D4 to 9), slightly slower day 1.
@@ -275,11 +294,17 @@ def _rt_begin_turn(gs, mem, claims):
     prev = mem.get("prev_inv")
     dump = {}
     if prev is not None:
+        events = mem.setdefault("dump_events", {})
+        inv_hist = mem.setdefault("inv_hist", {})
         for item in PREMIUM:
             sold = mem.get("prev_sell", {}).get(item, 0)
             delta = gs.inventory.get(item, 0) - prev.get(item, 0)
-            if delta - sold >= 5:  # inventory grew beyond our own sales
+            net = delta - sold
+            inv_hist.setdefault(item, []).append(net)
+            if net >= 5:  # inventory grew beyond our own sales
                 dump[item] = True
+                if META_OPPMODEL_ON:
+                    events.setdefault(item, []).append((gs.day, gs.hour))
     mem["dump"] = dump
     mem["prev_inv"] = dict(gs.inventory)
     claims.clear()
@@ -609,6 +634,34 @@ def _rt_track_stall(stall, prod, stock, had_order):
         stall[prod] = stall.get(prod, 0) + 1
 
 
+def _rt_opp_predicted(events, prod, day, hour):
+    """Rhythm front-run: the rival dumped this product near the current
+    hour of day within the last three days, so a repeat is expected in
+    this window -- sell one turn before the price breaks."""
+    ev = events.get(prod) or []
+    if len(ev) < META_PRED_MIN_N:
+        return False
+    for d, h in ev:
+        if 1 <= day - d <= 3 and abs(h - hour) <= META_PRED_WINDOW_HOUR:
+            return True
+    return False
+
+
+def _rt_opp_surge(hist):
+    """Stock-surge warning: the rival's net accumulation over the last
+    META_SURGE_SPAN turns outruns their historical pace by
+    META_SURGE_MULT -- a big dump is being banked, so get out at the
+    dump floor while the price still holds."""
+    if len(hist) < 2 * META_SURGE_SPAN:
+        return False
+    span = sum(hist[-META_SURGE_SPAN:])
+    if span < META_SURGE_MIN:
+        return False
+    prior = hist[:-META_SURGE_SPAN]
+    base = META_SURGE_SPAN * sum(prior) / len(prior)
+    return span >= META_SURGE_MULT * max(base, 0.0)
+
+
 def meta_market_orders(gs, mem):
     orders = []
     invest = []
@@ -735,6 +788,9 @@ def meta_market_orders(gs, mem):
     stall = mem.setdefault("stall", {})
     # price history for the momentum floor (booked once per turn here)
     hist = mem.setdefault("price_hist", {})
+    # online opponent model: booked dump events + accumulation pace
+    events = mem.get("dump_events", {})
+    inv_hist = mem.get("inv_hist", {})
     sells = []
     for prod in PREMIUM:
         stock = shed.get(prod, 0)
@@ -744,14 +800,24 @@ def meta_market_orders(gs, mem):
             continue
         base = BASE_PRICES[prod]
         inv_now = gs.inventory.get(prod, MARKET_PARAMS[prod]["I0"])
+        opp_trig = False
         if dump.get(prod):
             factor = META_FLOOR_DUMP         # rival dumping: get out now
-        elif _rt_town_wants(gs, prod):
-            factor = META_FLOOR_TOWN         # shop demand: push the line
         else:
-            factor = META_FLOOR_NORMAL       # normal flow selling
+            if META_OPPMODEL_ON:
+                if _rt_opp_surge(inv_hist.get(prod, [])):
+                    factor = META_FLOOR_DUMP  # hoarding surge: bail early
+                    opp_trig = True
+                elif _rt_opp_predicted(events, prod, day, hour):
+                    factor = META_FLOOR_PRED  # rhythm hit: front-run it
+                    opp_trig = True
+            if not opp_trig:
+                if _rt_town_wants(gs, prod):
+                    factor = META_FLOOR_TOWN   # shop demand: push the line
+                else:
+                    factor = META_FLOOR_NORMAL  # normal flow selling
         h = hist.setdefault(prod, [])
-        if META_MOMENTUM_ON and not dump.get(prod) \
+        if META_MOMENTUM_ON and not dump.get(prod) and not opp_trig \
                 and len(h) >= META_MOMENTUM_WINDOW:
             ref = h[-META_MOMENTUM_WINDOW]
             price_now = gs.prices.get(prod, 0)
